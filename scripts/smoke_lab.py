@@ -52,16 +52,23 @@ def _parse_args(pairs: list[str]) -> dict[str, Any]:
     return out
 
 
-def _raw_shape(body: RawBody) -> dict[str, Any]:
+def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
     """Shape of a raw XML body: size, content type, file name, root tag and the NAMES of its direct children.
     Never prints any element text, attribute or value."""
-    root = ET.fromstring(body.text)
+    root = ET.fromstring(body.text, forbid_dtd=True)
+    revision = root.find("revision")
+    rev: dict[str, str] = {}
+    if revision is not None:
+        rev = {c.tag: (c.text or "")[:120] for c in revision if c.tag in {"time", "username", "description"}}
     return {
         "characters": len(body),
         "content_type": body.content_type,
         "filename": body.filename,
         "root_tag": root.tag,
         "child_tags": [child.tag for child in root],
+        "revision (time, username, description only)": rev,
+        "newest id from backup_list": newest_id,
+        "header filename ends with newest id": bool(newest_id) and body.filename.endswith(newest_id),
     }
 
 
@@ -132,7 +139,11 @@ def main() -> int:
         if ns.endpoint:
             spec = ENDPOINTS.get(ns.endpoint)
             if spec is not None and spec.raw:
-                out = _raw_shape(server._api.call_raw(ns.endpoint, ns.suffix or ""))
+                listing = server._api.call("backup_list", suffix="this")
+                items = listing.get("items") if isinstance(listing, dict) else None
+                first = items[0] if isinstance(items, list) and items else None
+                newest = str(first.get("id", "")) if isinstance(first, dict) else ""
+                out = _raw_shape(server._api.call_raw(ns.endpoint, ns.suffix or ""), newest)
             else:
                 out = _shape(server._api.call(ns.endpoint, suffix=ns.suffix, json=call_args or None))
         else:

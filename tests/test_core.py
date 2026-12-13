@@ -182,9 +182,9 @@ def test_call_raw_errors_have_no_body_or_credentials():
 
 
 def test_call_raw_does_not_follow_redirects():
-    with pytest.raises(ac.ApiError, match="content type|HTTP 3"):
-        api(lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"})).call_raw(
-            "config_download", "this")
+    with pytest.raises(ac.ApiError, match="HTTP 302"):
+        api(lambda r: httpx.Response(302, content=XML.encode(), headers={**HEADERS, "location": "https://e.example/x"})
+            ).call_raw("config_download", "this")
 
 
 def test_odd_content_disposition_gives_empty_filename():
@@ -204,3 +204,10 @@ def test_raw_endpoint_invariants(kwargs):
 
 def test_only_one_raw_endpoint_is_registered():
     assert [n for n, e in ac.ENDPOINTS.items() if e.raw] == ["config_download"]
+
+
+def test_redaction_refuses_a_dtd():
+    with pytest.raises(RedactionError):
+        redact_config_xml('<!DOCTYPE opnsense [<!ENTITY x "y">]><opnsense><a>&x;</a></opnsense>')
+    with pytest.raises(RedactionError):
+        redact_config_xml("<!DOCTYPE opnsense><opnsense><a/></opnsense>")

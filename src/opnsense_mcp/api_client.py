@@ -193,6 +193,8 @@ class OPNsenseAPI:
             raise BlockedEndpoint(f"unknown endpoint name: {name}")
         if not ep.raw:
             raise BlockedEndpoint(f"endpoint {name} is not a raw endpoint: use call")
+        if ep.write and not self._allow_writes:  # cannot happen for a raw endpoint; kept so every path has the gate
+            raise WritesDisabled("writes are disabled (OPNSENSE_ALLOW_WRITES is not true)")
         if suffix not in ep.suffixes or not _SUFFIX_RE.fullmatch(suffix):
             raise BlockedEndpoint("invalid path suffix")
         path = check_path(f"{ep.path}/{suffix}")
@@ -200,7 +202,7 @@ class OPNsenseAPI:
             with self._client.stream("GET", path) as resp:
                 if resp.status_code in (401, 403):
                     raise ApiError(f"HTTP {resp.status_code}: check API user, privileges and Source Networks")
-                if resp.status_code >= 400:
+                if resp.status_code != 200:
                     raise ApiError(f"HTTP {resp.status_code} from {path}")
                 content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                 if content_type not in _RAW_CONTENT_TYPES:

@@ -24,7 +24,7 @@ def _is_sensitive(tag: str) -> bool:
 
 def redact_config_xml(xml_text: str, include_sensitive: bool = False) -> str:
     try:
-        root = ET.fromstring(xml_text)
+        root = ET.fromstring(xml_text, forbid_dtd=True)
     except Exception:
         raise RedactionError("config could not be parsed; refusing to return it") from None
     if include_sensitive:

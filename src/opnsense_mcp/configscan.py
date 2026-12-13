@@ -478,6 +478,8 @@ def check_firewall_services_open(rules: list[Rule], settings: ManagementSettings
                    "the web GUI listens on this interface and is reachable from it." if web else
                    "SSH listens on this interface and is reachable from it." if ssh else
                    "neither the web GUI nor SSH listens on this interface."))
+        if web or ssh:
+            text += " Rule order is not analysed: an earlier rule on this interface may block it."
         findings.append(Finding(
             "firewall_services_open", severity, text, rule,
             {"web_gui_reachable": web, "ssh_reachable": ssh,

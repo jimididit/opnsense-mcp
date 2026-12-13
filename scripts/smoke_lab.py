@@ -34,6 +34,11 @@ LAB_HOST = "192.168.71.2"
 
 def _shape(data: Any) -> dict[str, Any]:
     """Key names and list lengths only, one level down; no values except product_version."""
+    if isinstance(data, list):
+        out_list: dict[str, Any] = {"type": "list", "len": len(data)}
+        if data and isinstance(data[0], dict):
+            out_list["[0].keys"] = sorted(data[0])
+        return out_list
     if not isinstance(data, dict):
         return {"type": type(data).__name__}
     out: dict[str, Any] = {"top_level_keys": sorted(data)}

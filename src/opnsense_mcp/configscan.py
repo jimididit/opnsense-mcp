@@ -20,12 +20,10 @@ from .sanitize import clean_text
 _MVC_RULES = "OPNsense/Firewall/Filter/rules/rule"
 _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
-_NOT_ANALYSED = (
-    "legacy-style filter rules", "NAT port forwards and outbound NAT", "automatic rules", "all non-rule settings",
-)
+_NOT_ANALYSED = ("NAT port forwards and outbound NAT", "automatic rules", "all non-rule settings")
 _LEGACY_WARNING = (
-    "Legacy-style filter rules exist and were not analysed: a result without findings does not mean the "
-    "rule set is clean."
+    "Legacy-style filter rules were read with a parser built from OPNsense's own source and not yet confirmed "
+    "on real data: check that `legacy_rules` matches the number of rules you expect."
 )
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -36,6 +34,7 @@ class ConfigScanError(RuntimeError):
 
 @dataclass(frozen=True)
 class Rule:
+    origin: str  # "mvc" (new rules page) or "legacy" (config.xml filter/rule)
     uuid: str
     sequence: str
     enabled: bool
@@ -63,6 +62,7 @@ class Rule:
 
     def summary(self) -> dict[str, Any]:
         return {
+            "origin": self.origin,
             "uuid": self.uuid,
             "sequence": self.sequence,
             "interfaces": list(self.interfaces),
@@ -111,6 +111,7 @@ def mvc_rules(root: Element) -> list[Rule]:
         )
         rules.append(
             Rule(
+                origin="mvc",
                 uuid=clean_text(el.get("uuid", ""), 36),
                 sequence=_text(el, "sequence", 10),
                 enabled=(el.findtext("enabled") or "").strip() == "1",
@@ -133,8 +134,58 @@ def mvc_rules(root: Element) -> list[Rule]:
     return rules
 
 
-def legacy_rule_count(root: Element) -> int:
-    return len(root.findall(_LEGACY_RULES))
+def _legacy_side(rule: Element, tag: str) -> tuple[str, bool, str]:
+    """(address, negated, port) of a legacy source or destination element."""
+    side = rule.find(tag)
+    if side is None:
+        return "any", False, ""
+    if side.find("any") is not None:
+        address = "any"
+    else:
+        address = _text(side, "network") or _text(side, "address") or "any"
+    port = _text(side, "port").replace("-any", "-65535")
+    if port.startswith("any-"):
+        port = "1-" + port[4:]
+    return address, side.find("not") is not None, port
+
+
+def _legacy_flag(rule: Element, tag: str) -> bool:
+    """PHP-style truthiness as used by OPNsense: present, non-empty and not "0"."""
+    return (rule.findtext(tag) or "").strip() not in ("", "0")
+
+
+def legacy_rules(root: Element) -> list[Rule]:
+    """Legacy-style rules (config.xml filter/rule), read the way OPNsense's own list_legacy_rules.php reads them
+    (26.7 source). Built from that source and not yet confirmed on real data."""
+    rules = []
+    for index, el in enumerate(root.findall(_LEGACY_RULES), start=1):
+        source, source_not, source_port = _legacy_side(el, "source")
+        dest, dest_not, dest_port = _legacy_side(el, "destination")
+        rules.append(
+            Rule(
+                origin="legacy",
+                uuid=clean_text(el.get("uuid", ""), 36),
+                sequence=str(index),
+                enabled=not _legacy_flag(el, "disabled"),
+                action=(_text(el, "type", 10) or "pass").lower(),
+                interfaces=tuple(
+                    clean_text(i.strip(), 20) for i in (el.findtext("interface") or "").split(",") if i.strip()
+                ),
+                interface_not=_legacy_flag(el, "interfacenot"),
+                direction=_text(el, "direction", 10) or "in",
+                ipprotocol=_text(el, "ipprotocol", 10) or "inet",
+                protocol=(_text(el, "protocol", 20) or "any").upper(),
+                source=source,
+                source_not=source_not,
+                source_port=source_port,
+                destination=dest,
+                destination_not=dest_not,
+                destination_port=dest_port,
+                log=_legacy_flag(el, "log"),
+                description=_text(el, "descr"),
+            )
+        )
+    return rules
 
 
 def check_pass_rule_logging_off(rules: list[Rule]) -> list[Finding]:
@@ -177,11 +228,12 @@ def _revision(root: Element) -> dict[str, str]:
 
 def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     root = parse_config(xml_text)
-    rules = mvc_rules(root)
-    legacy = legacy_rule_count(root)
+    new_rules = mvc_rules(root)
+    old_rules = legacy_rules(root)
+    rules = new_rules + old_rules
     findings = sorted(
         (f for _, check in CHECKS for f in check(rules)),
-        key=lambda f: (_SEVERITY_ORDER[f.severity], f.rule.sequence.zfill(10)),
+        key=lambda f: (_SEVERITY_ORDER[f.severity], f.rule.origin, f.rule.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
     for f in findings:
@@ -190,11 +242,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         "revision": _revision(root),
         "coverage": {
             "rules_analysed": len(rules),
-            "legacy_rules_not_analysed": legacy,
-            "filter_rules_complete": legacy == 0,
+            "mvc_rules": len(new_rules),
+            "legacy_rules": len(old_rules),
             "not_analysed": list(_NOT_ANALYSED),
             "checks_run": [name for name, _ in CHECKS],
-            **({"warning": _LEGACY_WARNING} if legacy else {}),
+            **({"warning": _LEGACY_WARNING} if old_rules else {}),
         },
         "finding_counts": counts,
         "findings_returned": min(len(findings), max_findings),

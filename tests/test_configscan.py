@@ -31,7 +31,7 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     )
     out = configscan.review(xml)
     cov = out["coverage"]
-    assert (cov["rules_analysed"], cov["legacy_rules_not_analysed"], cov["filter_rules_complete"]) == (5, 0, True)
+    assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off"] and "warning" not in cov
     assert any("NAT" in item for item in cov["not_analysed"])
     assert out["finding_counts"] == {"medium": 1, "info": 1}
@@ -51,12 +51,54 @@ def test_multiple_interfaces_and_text_cleaning():
     assert len(f["rule"]["description"]) == 80 and "<" not in f["rule"]["description"]
 
 
-def test_legacy_rules_are_counted_not_analysed():
-    xml = config(rule("u1", log="1"), legacy="<rule><type>pass</type><interface>wan</interface></rule>" * 2)
+def legacy(*, type_="pass", interface="wan", source="<any/>", dest="<network>wanip</network><port>8081</port>",
+           extra="", descr="old rule", protocol="tcp", direction=""):
+    d = f"<direction>{direction}</direction>" if direction else ""
+    return (f"<rule><type>{type_}</type><interface>{interface}</interface><ipprotocol>inet</ipprotocol>"
+            f"<protocol>{protocol}</protocol>{d}<source>{source}</source><destination>{dest}</destination>"
+            f"<descr>{descr}</descr>{extra}</rule>")
+
+
+# Legacy fixtures follow OPNsense's list_legacy_rules.php (26.7 source); they are NOT confirmed on real data.
+def test_legacy_rules_are_analysed_and_flagged_as_unconfirmed():
+    xml = config(rule("u1", log="1"), legacy=legacy() + legacy(extra="<log>1</log>", descr="logged"))
     out = configscan.review(xml)
     cov = out["coverage"]
-    assert cov["legacy_rules_not_analysed"] == 2 and out["findings"] == []
-    assert cov["filter_rules_complete"] is False and "not mean the rule set is clean" in cov["warning"]
+    assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (3, 1, 2)
+    assert "not yet confirmed" in cov["warning"]
+    assert [f["rule"]["origin"] for f in out["findings"]] == ["legacy"]
+    f = out["findings"][0]
+    assert (f["severity"], f["rule"]["protocol"], f["rule"]["source"], f["rule"]["destination"]) == (
+        "medium", "TCP", "any", "wanip")
+    assert f["rule"]["destination_port"] == "8081" and f["rule"]["description"] == "old rule"
+
+
+def test_legacy_flags_follow_the_php_truthiness():
+    xml = config("", legacy=(
+        legacy(extra="<disabled>1</disabled>", descr="disabled")  # disabled: skipped
+        + legacy(extra="<log>0</log>", descr="log zero")  # "0" is empty in PHP: logging off, finding
+        + legacy(extra="<disabled>0</disabled>", descr="disabled zero")  # "0": still enabled, finding
+        + legacy(extra="<log/>", descr="empty log element")  # empty: logging off, finding
+        + legacy(type_="block", descr="block")
+    ))
+    assert {f["rule"]["description"] for f in configscan.review(xml)["findings"]} == {
+        "log zero", "disabled zero", "empty log element"}
+
+
+def test_legacy_negation_ports_floating_and_interface_lists():
+    xml = config("", legacy=legacy(
+        interface="lan,opt1", source="<not/><address>10.0.0.5</address><port>any-1024</port>",
+        dest="<any/><port>80-any</port>", extra="<interfacenot>1</interfacenot>", direction="any"))
+    r = configscan.review(xml)["findings"][0]["rule"]
+    assert r["interfaces"] == ["lan", "opt1"] and r["interface_not"] is True and r["direction"] == "any"
+    assert (r["source"], r["source_not"], r["source_port"]) == ("10.0.0.5", True, "1-1024")
+    assert (r["destination"], r["destination_not"], r["destination_port"]) == ("any", False, "80-65535")
+
+
+def test_legacy_rule_with_missing_sections_defaults_to_any():
+    xml = config("", legacy="<rule><interface>wan</interface></rule>")
+    r = configscan.review(xml)["findings"][0]["rule"]
+    assert (r["source"], r["destination"], r["protocol"], r["direction"]) == ("any", "any", "ANY", "in")
 
 
 def test_max_findings_caps_the_list_but_not_the_counts():

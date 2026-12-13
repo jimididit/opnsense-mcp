@@ -304,3 +304,11 @@ def test_state_control_endpoints_not_registered():
     paths = {ep.path for ep in ac.ENDPOINTS.values()}
     for p in ["del_state", "kill_states", "flush_sources", "flush_states", "flush_pf_top_cache"]:
         assert f"diagnostics/firewall/{p}" not in paths
+
+
+def test_log_clear_endpoints_blocked():
+    for p in ["diagnostics/log/core/filter/clear", "diagnostics/log/core/dnsmasq/clear",
+              "/diagnostics/log/core/filter/clear/"]:
+        with pytest.raises(ac.BlockedEndpoint):
+            ac.check_path(p)
+    assert ac.check_path("diagnostics/log/core/filter") == "diagnostics/log/core/filter"

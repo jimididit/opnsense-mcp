@@ -11,6 +11,7 @@ from fastmcp import FastMCP
 
 from .api_client import ApiError, OPNsenseAPI
 from .config import load_config
+from .logparse import Aggregator
 
 mcp = FastMCP("opnsense")
 _api: OPNsenseAPI | None = None
@@ -220,6 +221,14 @@ def opn_interfaces() -> dict[str, Any]:
     return {"total": len(entries), "entries": entries}
 
 
+def _has_more(counted: Any, page: int, size: int) -> bool:
+    """Is there a row after this page? The firewall's row offset is inclusive, so page 1 holds rows 1..size and
+    page n >= 2 holds rows offset..offset + size - 1 (offset = (n - 1) * size); it stops counting at
+    offset + size + 1, so `counted` is only good for comparing against the last row this page reached."""
+    last = size if page == 1 else (page - 1) * size + size - 1
+    return isinstance(counted, int) and counted > last
+
+
 _SEARCH_RE = re.compile(r"[A-Za-z0-9 .:,_/=@\[\]-]{0,200}")
 _LINE_MAX_LEN = 500
 _MAX_SINCE_HOURS = 24 * 365
@@ -273,10 +282,78 @@ def opn_firewall_log_search(
     if page == 2:
         # The firewall's offset is inclusive, so page 2 starts with the last entry of page 1; drop that repeat.
         entries = entries[1:]
-    counted = data.get("total_rows")
-    # The firewall stops counting at offset + limit + 1, so a count above offset + limit means more rows exist.
-    has_more = isinstance(counted, int) and counted > (page - 1) * limit + limit
+    has_more = _has_more(data.get("total_rows"), page, limit)
     return {"page": page, "returned": len(entries), "has_more": has_more, "entries": entries}
+
+
+_SUMMARY_PAGE = 5000
+_SUMMARY_MAX_ROWS = 50_000
+_SUMMARY_MAX_TOP = 25
+
+
+def _check_int(name: str, value: Any, low: int, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer from {low} to {high}")
+
+
+@mcp.tool()
+def opn_log_summary(
+    since_hours: int = 24, max_rows: int = 20_000, top_n: int = 10, include_pass: bool = False
+) -> dict[str, Any]:
+    """Summarise the firewall log for the last `since_hours` hours (read-only). Aggregates only, no raw lines.
+
+    Needs 'Diagnostics: Logs: Firewall: Plain View'. Reads up to `max_rows` log lines (1-50000, default
+    20000), newest first, and returns counts by action, interface and direction, counts per hour (per day
+    above 48 hours), top rules, top sources, services and flows (blocked traffic only, or all traffic when
+    `include_pass` is true), and `scan_signal`: blocked sources ranked by distinct destination ports and
+    hosts (a count, not a verdict). `top_n` is 1-25. Check `window.status`: 'complete' means the whole
+    window was read; 'truncated' means the row budget or page limit stopped the read, so the figures cover
+    only the newest part (see `oldest`). Timestamps are firewall local time. Lines that do not parse are
+    counted in `rows.unparsed`. Only validated addresses, ports, protocols, rule ids and interface names are
+    returned; no log text is passed through.
+    """
+    _check_int("since_hours", since_hours, 1, _MAX_SINCE_HOURS)
+    _check_int("max_rows", max_rows, 1, _SUMMARY_MAX_ROWS)
+    _check_int("top_n", top_n, 1, _SUMMARY_MAX_TOP)
+    if not isinstance(include_pass, bool):
+        raise ValueError("include_pass must be true or false")
+    api = _get_api()
+    agg = Aggregator(top_scope="all" if include_pass else "blocked", by_day=since_hours > 48)
+    valid_from = int(time.time()) - since_hours * 3600
+    page_size = min(_SUMMARY_PAGE, max_rows)
+    max_pages = 2 * (max_rows // page_size) + 3
+    previous: set[tuple[str, str]] = set()
+    added = dupes = pages = 0
+    more = True
+    for page in range(1, max_pages + 1):
+        data = _as_dict(api.call("log_filter", json={"rowCount": page_size, "current": page, "validFrom": valid_from}))
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            raise ApiError("unexpected response shape")
+        pages += 1
+        keys: set[tuple[str, str]] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = (str(row.get("timestamp", "")), str(row.get("line", "")))
+            keys.add(key)
+            if key in previous:
+                dupes += 1
+            elif added < max_rows:
+                agg.add(row.get("timestamp"), row.get("line"))
+                added += 1
+        more = _has_more(data.get("total_rows"), page, page_size)
+        previous = keys
+        if not more or added >= max_rows or not rows:
+            break
+    window = {
+        "since_hours": since_hours,
+        "status": "truncated" if more else "complete",
+        "pages": pages,
+        "duplicates_dropped": dupes,
+        "time_zone": "firewall local time",
+    }
+    return {"window": window, **agg.result(top_n)}
 
 
 def main() -> None:

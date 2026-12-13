@@ -81,3 +81,126 @@ def test_redaction():
         redact_config_xml("<a><b></a>")
     with pytest.raises(RedactionError):
         redact_config_xml('<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><a>&e;</a>')
+
+
+# ---- raw endpoints (config download) ----
+
+XML = '<?xml version="1.0"?><opnsense><system><password>TOPSECRET</password></system></opnsense>'
+HEADERS = {"content-type": "application/octet-stream",
+           "content-disposition": "attachment; filename=config-fw.lan-config-1797144522.1697.xml"}
+
+
+def raw_ok(request):
+    return httpx.Response(200, content=XML.encode(), headers=HEADERS)
+
+
+def test_call_raw_returns_a_body_that_hides_its_content():
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return raw_ok(r)
+
+    body = api(handler).call_raw("config_download", "this")
+    assert seen == [("GET", "/api/core/backup/download/this")]
+    assert body.text == XML and body.filename == "config-fw.lan-config-1797144522.1697.xml"
+    assert "TOPSECRET" not in repr(body) and "TOPSECRET" not in str(body) and "TOPSECRET" not in f"{body}"
+    assert str(len(XML)) in repr(body)
+    import pickle
+
+    with pytest.raises(TypeError):
+        pickle.dumps(body)
+
+
+def test_call_and_call_raw_refuse_each_others_endpoints():
+    a = api(raw_ok)
+    with pytest.raises(ac.BlockedEndpoint, match="call_raw"):
+        a.call("config_download", suffix="this")
+    with pytest.raises(ac.BlockedEndpoint, match="not a raw"):
+        a.call_raw("firmware_status", "this")
+    with pytest.raises(ac.BlockedEndpoint):
+        a.call_raw("nope", "this")
+
+
+@pytest.mark.parametrize("suffix", ["config-1797144522.1697.xml", "that", "..", "a/b", "", "THIS"])
+def test_call_raw_only_accepts_the_registered_suffix(suffix):
+    calls = []
+    a = api(lambda r: calls.append(1) or raw_ok(r))
+    with pytest.raises(ac.BlockedEndpoint):
+        a.call_raw("config_download", suffix)
+    assert calls == []
+
+
+def test_call_raw_blocklist_still_applies(monkeypatch):
+    monkeypatch.setitem(ac.ENDPOINTS, "bad", ac.Endpoint(
+        "core/backup/restore", raw=True, max_bytes=10, suffixes=frozenset({"this"})))
+    with pytest.raises(ac.BlockedEndpoint, match="blocked"):
+        api(raw_ok).call_raw("bad", "this")
+
+
+def test_call_raw_size_cap_by_stream_and_by_header(monkeypatch):
+    monkeypatch.setitem(ac.ENDPOINTS, "config_download", ac.Endpoint(
+        "core/backup/download", raw=True, max_bytes=50, suffixes=frozenset({"this"})))
+    with pytest.raises(ac.ApiError, match="too large") as exc:
+        api(raw_ok).call_raw("config_download", "this")
+    assert "TOPSECRET" not in str(exc.value)
+    # no Content-Length: a streamed body past the cap is still refused (the mock adds the header, so drop it)
+    def chunked(request):
+        def gen():
+            yield b"<?xml " + b"x" * 40
+            yield b"y" * 40
+        return httpx.Response(200, content=gen(), headers={"content-type": "application/xml"})
+
+    with pytest.raises(ac.ApiError, match="too large"):
+        api(chunked).call_raw("config_download", "this")
+
+
+@pytest.mark.parametrize("headers,body,message", [
+    ({"content-type": "text/html"}, XML.encode(), "content type"),
+    ({}, XML.encode(), "content type"),
+    ({"content-type": "application/octet-stream"}, b"<html>login</html>", "not an XML"),
+    ({"content-type": "application/octet-stream"}, b"\xff\xfe\x00bad", "valid text"),
+])
+def test_call_raw_refuses_wrong_responses(headers, body, message):
+    with pytest.raises(ac.ApiError, match=message):
+        api(lambda r: httpx.Response(200, content=body, headers=headers)).call_raw("config_download", "this")
+
+
+def test_call_raw_errors_have_no_body_or_credentials():
+    with pytest.raises(ac.ApiError, match="403") as exc:
+        api(lambda r: httpx.Response(403, content=b"TOPSECRET")).call_raw("config_download", "this")
+    assert "TOPSECRET" not in str(exc.value)
+    with pytest.raises(ac.ApiError, match="HTTP 500"):
+        api(lambda r: httpx.Response(500, content=b"TOPSECRET")).call_raw("config_download", "this")
+
+    def boom(request):
+        raise httpx.ConnectError("TOPSECRET failure")
+
+    with pytest.raises(ac.ApiError, match="ConnectError") as exc2:
+        api(boom).call_raw("config_download", "this")
+    assert "TOPSECRET" not in str(exc2.value)
+
+
+def test_call_raw_does_not_follow_redirects():
+    with pytest.raises(ac.ApiError, match="content type|HTTP 3"):
+        api(lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"})).call_raw(
+            "config_download", "this")
+
+
+def test_odd_content_disposition_gives_empty_filename():
+    odd = {**HEADERS, "content-disposition": "attachment; filename=..%2F..%2Fetc%2Fpasswd"}
+    body = api(lambda r: httpx.Response(200, content=XML.encode(), headers=odd)).call_raw("config_download", "this")
+    assert body.filename == ""
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"method": "POST"}, {"write": True}, {"max_bytes": 0}, {"suffixes": frozenset()},
+])
+def test_raw_endpoint_invariants(kwargs):
+    base = {"raw": True, "max_bytes": 10, "suffixes": frozenset({"this"})}
+    with pytest.raises(ValueError):
+        ac.Endpoint("core/backup/download", **{**base, **kwargs})
+
+
+def test_only_one_raw_endpoint_is_registered():
+    assert [n for n, e in ac.ENDPOINTS.items() if e.raw] == ["config_download"]

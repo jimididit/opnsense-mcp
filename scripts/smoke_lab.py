@@ -22,10 +22,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import defusedxml.ElementTree as ET  # noqa: N817
 from fastmcp import Client
 
 from opnsense_mcp import server
-from opnsense_mcp.api_client import OPNsenseAPI
+from opnsense_mcp.api_client import ENDPOINTS, OPNsenseAPI, RawBody
 from opnsense_mcp.config import ConfigError, load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,19 @@ def _parse_args(pairs: list[str]) -> dict[str, Any]:
         except ValueError:
             out[key] = raw
     return out
+
+
+def _raw_shape(body: RawBody) -> dict[str, Any]:
+    """Shape of a raw XML body: size, content type, file name, root tag and the NAMES of its direct children.
+    Never prints any element text, attribute or value."""
+    root = ET.fromstring(body.text)
+    return {
+        "characters": len(body),
+        "content_type": body.content_type,
+        "filename": body.filename,
+        "root_tag": root.tag,
+        "child_tags": [child.tag for child in root],
+    }
 
 
 def _shape(data: Any) -> dict[str, Any]:
@@ -116,7 +130,11 @@ def main() -> int:
     server._api = OPNsenseAPI(config)
     try:
         if ns.endpoint:
-            out = _shape(server._api.call(ns.endpoint, suffix=ns.suffix, json=call_args or None))
+            spec = ENDPOINTS.get(ns.endpoint)
+            if spec is not None and spec.raw:
+                out = _raw_shape(server._api.call_raw(ns.endpoint, ns.suffix or ""))
+            else:
+                out = _shape(server._api.call(ns.endpoint, suffix=ns.suffix, json=call_args or None))
         else:
             out = asyncio.run(_run(ns.tool, call_args))
     except Exception as exc:

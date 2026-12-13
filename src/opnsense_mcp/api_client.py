@@ -6,6 +6,8 @@ Rules enforced on every request:
   3. A blocklist (halt, reboot, firmware update, config restore, ...) is always refused,
      checked after path normalization.
   4. Path suffixes (UUIDs etc.) must match a single-segment allowlist regex.
+  5. Raw (non-JSON) responses exist only for endpoints registered raw=True, through call_raw(), with a
+     size cap, a content-type check and a body that never appears in repr, str or error messages.
 
 Target release: OPNsense 26.7.x (snake_case endpoints, no savepoint API).
 """
@@ -16,6 +18,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -51,6 +54,14 @@ class Endpoint:
     path: str
     method: str = "GET"
     write: bool = False
+    # Raw endpoints return a non-JSON body (the config download). They are read-only by construction.
+    raw: bool = False
+    max_bytes: int = 0
+    suffixes: frozenset[str] = frozenset()  # the only suffixes a raw endpoint accepts
+
+    def __post_init__(self) -> None:
+        if self.raw and (self.method != "GET" or self.write or self.max_bytes <= 0 or not self.suffixes):
+            raise ValueError("a raw endpoint must be a GET, not a write, with a size cap and fixed suffixes")
 
 
 # Add entries one at a time as the matching tool is built and the privilege is granted.
@@ -68,6 +79,8 @@ ENDPOINTS: dict[str, Endpoint] = {
     "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
     "backup_providers": Endpoint("core/backup/providers"),  # probe only: no tool uses it
     "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
+    # The newest saved config.xml (raw XML). Read only through call_raw and parsed in memory; never returned.
+    "config_download": Endpoint("core/backup/download", raw=True, max_bytes=5_000_000, suffixes=frozenset({"this"})),
 }
 
 
@@ -83,6 +96,46 @@ def check_path(path: str) -> str:
         if pattern.match(norm):
             raise BlockedEndpoint(f"endpoint is blocked: {norm}")
     return norm
+
+
+_RAW_CONTENT_TYPES = frozenset({"application/octet-stream", "application/xml", "text/xml"})
+_FILENAME_RE = re.compile(r"filename=([^;]+)", re.IGNORECASE)
+_SAFE_FILENAME_RE = re.compile(r"[A-Za-z0-9._@ -]{1,200}")
+
+
+class RawBody:
+    """A raw response body. Its text is reachable only through `.text`; printing, logging, repr or pickling it
+    shows the size only, so it cannot leak through a tool result or an error message by accident."""
+
+    __slots__ = ("_text", "content_type", "filename")
+
+    def __init__(self, text: str, content_type: str, filename: str) -> None:
+        self._text = text
+        self.content_type = content_type
+        self.filename = filename  # from Content-Disposition, validated; empty when missing or odd
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    def __len__(self) -> int:
+        return len(self._text)
+
+    def __repr__(self) -> str:
+        return f"<RawBody {len(self._text)} characters, content hidden>"
+
+    __str__ = __repr__
+
+    def __reduce__(self) -> Any:
+        raise TypeError("RawBody cannot be pickled")
+
+
+def _header_filename(disposition: str) -> str:
+    match = _FILENAME_RE.search(disposition)
+    if not match:
+        return ""
+    name = unquote(match.group(1).strip().strip('"'))
+    return name if _SAFE_FILENAME_RE.fullmatch(name) else ""
 
 
 class OPNsenseAPI:
@@ -109,6 +162,8 @@ class OPNsenseAPI:
         ep = ENDPOINTS.get(name)
         if ep is None:
             raise BlockedEndpoint(f"unknown endpoint name: {name}")
+        if ep.raw:
+            raise BlockedEndpoint(f"endpoint {name} returns a raw body: use call_raw")
         if ep.write and not self._allow_writes:
             raise WritesDisabled("writes are disabled (OPNSENSE_ALLOW_WRITES is not true)")
         path = ep.path
@@ -129,3 +184,44 @@ class OPNsenseAPI:
             return resp.json()
         except ValueError:
             raise ApiError("response was not JSON") from None
+
+    def call_raw(self, name: str, suffix: str) -> RawBody:
+        """Fetch a registered raw endpoint (GET only). Same registry, suffix and blocklist checks as call();
+        the body is read in a stream and refused past the endpoint's size cap."""
+        ep = ENDPOINTS.get(name)
+        if ep is None:
+            raise BlockedEndpoint(f"unknown endpoint name: {name}")
+        if not ep.raw:
+            raise BlockedEndpoint(f"endpoint {name} is not a raw endpoint: use call")
+        if suffix not in ep.suffixes or not _SUFFIX_RE.fullmatch(suffix):
+            raise BlockedEndpoint("invalid path suffix")
+        path = check_path(f"{ep.path}/{suffix}")
+        try:
+            with self._client.stream("GET", path) as resp:
+                if resp.status_code in (401, 403):
+                    raise ApiError(f"HTTP {resp.status_code}: check API user, privileges and Source Networks")
+                if resp.status_code >= 400:
+                    raise ApiError(f"HTTP {resp.status_code} from {path}")
+                content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                if content_type not in _RAW_CONTENT_TYPES:
+                    raise ApiError("unexpected content type")
+                declared = resp.headers.get("content-length", "")
+                if declared.isdigit() and int(declared) > ep.max_bytes:
+                    raise ApiError("response too large")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > ep.max_bytes:
+                        raise ApiError("response too large")
+                    chunks.append(chunk)
+                filename = _header_filename(resp.headers.get("content-disposition", ""))
+        except httpx.HTTPError as exc:
+            raise ApiError(f"request failed: {type(exc).__name__}") from None
+        try:
+            text = b"".join(chunks).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ApiError("response was not valid text") from None
+        if not text.lstrip("\ufeff \t\r\n").startswith(("<?xml", "<opnsense")):
+            raise ApiError("response was not an XML document")
+        return RawBody(text, content_type, filename)

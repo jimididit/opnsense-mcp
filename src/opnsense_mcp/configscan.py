@@ -161,6 +161,38 @@ class WanInterface:
 
 
 @dataclass(frozen=True)
+class ManagementSettings:
+    """Web GUI and SSH settings. An empty interface list means all interfaces; an absent element means the
+    default (GUI on all interfaces, SSH off)."""
+
+    web_protocol: str
+    web_port: str
+    web_interfaces: tuple[str, ...]
+    ssh_enabled: bool
+    ssh_port: str
+    ssh_root_login: bool
+    ssh_password_login: bool
+    ssh_interfaces: tuple[str, ...]
+    sequence: str = "0"
+    origin: str = "management"
+
+    def web_reaches(self, interface: str) -> bool:
+        return not self.web_interfaces or interface in self.web_interfaces
+
+    def ssh_reaches(self, interface: str) -> bool:
+        return self.ssh_enabled and (not self.ssh_interfaces or interface in self.ssh_interfaces)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "web_gui": {"protocol": self.web_protocol, "port": self.web_port or "default",
+                        "interfaces": list(self.web_interfaces) or ["all"]},
+            "ssh": {"enabled": self.ssh_enabled, "port": self.ssh_port or "22",
+                    "root_login": self.ssh_root_login, "password_login": self.ssh_password_login,
+                    "interfaces": list(self.ssh_interfaces) or ["all"]},
+        }
+
+
+@dataclass(frozen=True)
 class Alias:
     """A network or host alias, read for its name, type and address list only. Other alias types (URL tables,
     GeoIP, ports, ...) are recorded by name and type but their content is never read."""
@@ -175,11 +207,12 @@ class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward | WanInterface
+    subject: Rule | PortForward | WanInterface | ManagementSettings
     detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
-        key = {PortForward: "port_forward", WanInterface: "interface"}.get(type(self.subject), "rule")
+        key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management"}.get(
+            type(self.subject), "rule")
         out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
         if self.detail:
             out["detail"] = self.detail
@@ -360,6 +393,95 @@ def check_wan_interface_blocking(interfaces: list[WanInterface]) -> list[Finding
                 "wan_block_private", "low",
                 "The WAN interface does not block private networks (this can be intentional when the WAN sits "
                 "behind another router).", wan))
+    return findings
+
+
+def _interface_list(parent: Element | None, tag: str) -> tuple[str, ...]:
+    raw = parent.findtext(tag) if parent is not None else None
+    return tuple(clean_text(i.strip(), 20) for i in (raw or "").split(",") if i.strip())
+
+
+def management_settings(root: Element) -> ManagementSettings | None:
+    """Web GUI (system/webgui) and SSH (system/ssh) settings; None when neither element exists. Layout confirmed
+    on the lab: values are stored only when they differ from the defaults. Nothing else under system is read
+    (users, keys, certificates, ciphers are never touched)."""
+    web = root.find("system/webgui")
+    ssh = root.find("system/ssh")
+    if web is None and ssh is None:
+        return None
+    return ManagementSettings(
+        web_protocol=(_text(web, "protocol", 10) if web is not None else "") or "https",
+        web_port=_text(web, "port", 6) if web is not None else "",
+        web_interfaces=_interface_list(web, "interfaces"),
+        ssh_enabled=ssh is not None and _legacy_flag(ssh, "enabled"),
+        ssh_port=_text(ssh, "port", 6) if ssh is not None else "",
+        ssh_root_login=ssh is not None and _legacy_flag(ssh, "permitrootlogin"),
+        ssh_password_login=ssh is not None and _legacy_flag(ssh, "passwordauth"),
+        ssh_interfaces=_interface_list(ssh, "interfaces"),
+    )
+
+
+def check_ssh_settings(settings: ManagementSettings | None) -> list[Finding]:
+    if settings is None or not settings.ssh_enabled:
+        return []
+    findings = []
+    if settings.ssh_password_login:
+        findings.append(Finding("ssh_settings", "medium", "SSH allows password login.", settings))
+    if settings.ssh_root_login:
+        findings.append(Finding(
+            "ssh_settings", "low" if settings.ssh_password_login else "info",
+            "SSH permits root login" + ("." if settings.ssh_password_login else " (key only: password login is off)."),
+            settings))
+    if not settings.ssh_interfaces or "wan" in settings.ssh_interfaces:
+        findings.append(Finding(
+            "ssh_settings", "medium",
+            "SSH listens on all interfaces, the WAN included: it is reachable from any network a firewall rule "
+            "allows.", settings))
+    return findings
+
+
+def check_webgui_settings(settings: ManagementSettings | None) -> list[Finding]:
+    if settings is None:
+        return []
+    findings = []
+    if settings.web_protocol != "https":
+        findings.append(Finding("webgui_settings", "high", "The web GUI does not use HTTPS.", settings))
+    if not settings.web_interfaces or "wan" in settings.web_interfaces:
+        findings.append(Finding(
+            "webgui_settings", "info",
+            "The web GUI listens on all interfaces, the WAN included: it is reachable from any network a firewall "
+            "rule allows.", settings))
+    return findings
+
+
+def check_firewall_services_open(rules: list[Rule], settings: ManagementSettings | None) -> list[Finding]:
+    """Enabled pass rules from a non-WAN interface to the firewall itself on any protocol and port. The web GUI and
+    SSH are then reachable from that interface if they listen on it."""
+    effective = settings or ManagementSettings("https", "", (), False, "", False, False, ())
+    findings = []
+    for rule in rules:
+        if rule.floating or rule.interface_not or not rule.interfaces or "wan" in rule.interfaces:
+            continue
+        interface = rule.interfaces[0]
+        if not (
+            _is_pass_from_interface(rule, interface)
+            and rule.destination in ("(self)", f"{interface}ip") and not rule.destination_not
+            and _is_unrestricted(rule)
+        ):
+            continue
+        web = any(effective.web_reaches(i) for i in rule.interfaces)
+        ssh = any(effective.ssh_reaches(i) for i in rule.interfaces)
+        severity = "medium" if (web or ssh) and interface != "lan" else "low"
+        text = ("Pass rule to the firewall itself on any protocol and port: "
+                + ("the web GUI and SSH listen on this interface and are reachable from it."
+                   if web and ssh else
+                   "the web GUI listens on this interface and is reachable from it." if web else
+                   "SSH listens on this interface and is reachable from it." if ssh else
+                   "neither the web GUI nor SSH listens on this interface."))
+        findings.append(Finding(
+            "firewall_services_open", severity, text, rule,
+            {"web_gui_reachable": web, "ssh_reachable": ssh,
+             "web_gui_port": effective.web_port or "default", "ssh_port": effective.ssh_port or "22"}))
     return findings
 
 
@@ -629,11 +751,16 @@ RULE_CHECKS = (
 )
 NAT_CHECKS = (("port_forward", check_port_forward),)
 ISOLATION_CHECKS = (("wide_open_pass", check_wide_open_pass),)
+MANAGEMENT_CHECKS = (
+    ("firewall_services_open", check_firewall_services_open),
+    ("ssh_settings", check_ssh_settings),
+    ("webgui_settings", check_webgui_settings),
+)
 INTERFACE_CHECKS = (
     ("wan_block_bogons", check_wan_interface_blocking),
     ("wan_block_private", check_wan_interface_blocking),
 )
-CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS + ISOLATION_CHECKS
+CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS + ISOLATION_CHECKS + MANAGEMENT_CHECKS
 
 
 def _revision(root: Element) -> dict[str, str]:
@@ -659,11 +786,15 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     forwards = port_forwards(root)
     wans = wan_interfaces(root)
     known_aliases = aliases(root)
+    management = management_settings(root)
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
         + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)]
         + check_wan_interface_blocking(wans)
-        + check_wide_open_pass(rules, known_aliases),
+        + check_wide_open_pass(rules, known_aliases)
+        + check_firewall_services_open(rules, management)
+        + check_ssh_settings(management)
+        + check_webgui_settings(management),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -678,6 +809,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "wan_interfaces_assumed": list(_WAN_IDENTIFIERS),
             "wan_interface_found": bool(wans),
             "aliases_read": len(known_aliases),
+            "management_settings_found": management is not None,
             "floating_rules_skipped": sum(1 for r in rules if r.floating or not r.interfaces),
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",

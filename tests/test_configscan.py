@@ -38,7 +38,9 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     cov = out["coverage"]
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
-                                 "wan_block_private", "wide_open_pass"]
+                                 "wan_block_private", "wide_open_pass", "firewall_services_open", "ssh_settings",
+                                 "webgui_settings"]
+    assert cov["management_settings_found"] is False
     assert cov["wan_interface_found"] is False
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
     assert (cov["port_forwards"], cov["one_to_one_nat_rules"]) == (0, 0)
@@ -365,3 +367,67 @@ def test_wide_open_pass_skips_legacy_floating_rules_and_counts_them():
     out = configscan.review(xml)
     found = [f["rule"]["description"] for f in out["findings"] if f["check"] == "wide_open_pass"]
     assert found == ["normal"] and out["coverage"]["floating_rules_skipped"] == 1
+
+
+def mgmt(web="<protocol>https</protocol><interfaces>lan</interfaces>", ssh="<enabled>enabled</enabled>"):
+    return ("<system><webgui>" + web + "<ssl-certref>TOPSECRET-CERT</ssl-certref></webgui><ssh><group>admins</group>"
+            + ssh + "<keys>TOPSECRET-SSHKEY</keys></ssh></system>")
+
+
+def mgmt_findings(out, check):
+    return sorted((f["severity"], f["text"][:40]) for f in out["findings"] if f["check"] == check)
+
+
+def test_ssh_settings_from_the_lab_layout_and_client_like_values():
+    lab_like = mgmt(ssh="<noauto>1</noauto><interfaces>lan</interfaces><enabled>enabled</enabled>"
+                        "<passwordauth>1</passwordauth><port>2222</port><permitrootlogin>1</permitrootlogin>")
+    out = configscan.review(config("", extra=lab_like))
+    assert mgmt_findings(out, "ssh_settings") == [("low", "SSH permits root login."),
+                                                   ("medium", "SSH allows password login.")]
+    assert out["findings"][0]["management"]["ssh"] == {
+        "enabled": True, "port": "2222", "root_login": True, "password_login": True, "interfaces": ["lan"]}
+    client_like = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>52022</port>")
+    out = configscan.review(config("", extra=client_like))
+    assert [f[0] for f in mgmt_findings(out, "ssh_settings")] == ["info", "medium"]
+    assert mgmt_findings(out, "ssh_settings")[1] == ("medium", "SSH listens on all interfaces, the WAN i")
+    assert "TOPSECRET" not in str(out)
+
+
+def test_ssh_disabled_and_missing_settings_give_no_ssh_findings():
+    assert mgmt_findings(configscan.review(config("", extra=mgmt(ssh="<passwordauth>1</passwordauth>"))),
+                         "ssh_settings") == []
+    out = configscan.review(config(""))
+    assert out["coverage"]["management_settings_found"] is False
+    assert mgmt_findings(out, "ssh_settings") == [] and mgmt_findings(out, "webgui_settings") == []
+
+
+def test_webgui_settings():
+    http = configscan.review(config("", extra=mgmt(web="<protocol>http</protocol><interfaces>lan</interfaces>")))
+    assert mgmt_findings(http, "webgui_settings") == [("high", "The web GUI does not use HTTPS.")]
+    all_if = configscan.review(config("", extra=mgmt(web="<protocol>https</protocol>")))
+    assert [f[0] for f in mgmt_findings(all_if, "webgui_settings")] == ["info"]
+    bound = configscan.review(config("", extra=mgmt(web="<protocol>https</protocol><interfaces>lan,opt8</interfaces>")))
+    assert mgmt_findings(bound, "webgui_settings") == []
+
+
+def services_rule(uuid, interface, dest="(self)", port="", proto="any", source=None):
+    return rule(uuid, interface=interface, seq="5", source=source or interface, dest=dest, port=port, proto=proto)
+
+
+def test_firewall_services_open_follows_where_the_gui_and_ssh_listen():
+    rules = (services_rule("vlan_all", "opt2") + services_rule("lan_all", "lan")
+             + services_rule("own_ip", "opt3", dest="opt3ip")
+             + services_rule("dns_only", "opt4", port="53", proto="TCP")  # not any port: not this check
+             + services_rule("other_dest", "opt5", dest="opt8"))
+    everywhere = configscan.review(config(rules, extra=mgmt(web="<protocol>https</protocol>",
+                                                            ssh="<enabled>enabled</enabled>")))
+    found = {f["rule"]["uuid"]: (f["severity"], f["detail"]["web_gui_reachable"], f["detail"]["ssh_reachable"])
+             for f in everywhere["findings"] if f["check"] == "firewall_services_open"}
+    assert found == {"vlan_all": ("medium", True, True), "lan_all": ("low", True, True),
+                     "own_ip": ("medium", True, True)}
+    bound = configscan.review(config(rules, extra=mgmt(web="<protocol>https</protocol><interfaces>lan</interfaces>",
+                                                       ssh="<enabled>enabled</enabled><interfaces>lan</interfaces>")))
+    found = {f["rule"]["uuid"]: (f["severity"], f["detail"]["web_gui_reachable"])
+             for f in bound["findings"] if f["check"] == "firewall_services_open"}
+    assert found["vlan_all"] == ("low", False) and "neither the web GUI nor SSH" in next(
+        f["text"] for f in bound["findings"] if f["rule"]["uuid"] == "vlan_all" and f["check"] == "firewall_services_open")

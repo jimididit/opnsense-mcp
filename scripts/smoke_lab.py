@@ -99,6 +99,20 @@ def _nat_other(root: Any) -> dict[str, Any]:
     return result
 
 
+def _interface_shapes(root: Any) -> dict[str, Any]:
+    """Per interface: tag names plus the values of plain, non-secret settings (lab diagnostic only)."""
+    plain = {"enable", "descr", "blockpriv", "blockbogons", "if", "ipaddr", "ipaddrv6", "mtu", "spoofmac"}
+    out: dict[str, Any] = {}
+    interfaces = root.find("interfaces")
+    for iface in list(interfaces) if interfaces is not None else []:
+        item: dict[str, Any] = {"tags": [c.tag for c in iface]}
+        for child in iface:
+            if child.tag in plain:
+                item[child.tag] = "(set)" if child.tag == "spoofmac" else (child.text or "")[:40]
+        out[iface.tag] = item
+    return out
+
+
 def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
     """Shape of a raw XML body: size, content type, file name, root tag and the NAMES of its direct children.
     Never prints any element text, attribute or value."""
@@ -114,6 +128,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "root_tag": root.tag,
         "child_tags": [child.tag for child in root],
         "rules": _rule_shapes(root),
+        "interfaces": _interface_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

@@ -1,13 +1,15 @@
 """Review an OPNsense config.xml and return findings only. Pure code: no network.
 
-The XML is parsed in memory with defusedxml (DTDs and entities forbidden). Nothing from the document is
-returned except the fields of firewall rules that are listed below (interfaces, action, addresses, ports,
-protocol, a cleaned description) and a few revision fields; sections that hold secrets (users, certificates,
-VPNs, API keys) are never read. Every check is a small function over parsed rules.
+The XML is parsed in memory with defusedxml (DTDs and entities forbidden). The whole document is parsed in
+memory; nothing from it is extracted or returned except the fields of firewall rules and port forwards that are
+listed below (interfaces, action, addresses, ports, protocol, targets, a cleaned description), counts of outbound
+and 1:1 NAT entries, and a few revision fields. Every check is a small function over parsed rules.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -20,12 +22,14 @@ from .sanitize import clean_text
 _MVC_RULES = "OPNsense/Firewall/Filter/rules/rule"
 _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
-_NOT_ANALYSED = ("NAT port forwards and outbound NAT", "automatic rules", "all non-rule settings")
+_NAT_RULES = "nat/rule"
+_NOT_ANALYSED = ("outbound NAT rules", "1:1 NAT rules", "automatic rules", "all non-rule settings")
 _LEGACY_WARNING = (
     "Legacy-style filter rules were read with a parser built from OPNsense's own source and not yet confirmed "
     "on real data: check that `legacy_rules` matches the number of rules you expect."
 )
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+_INTERFACE_ADDRESS = re.compile(r"^(wan|lan|opt\d+)(ip)?$")
 
 
 class ConfigScanError(RuntimeError):
@@ -81,11 +85,65 @@ class Rule:
 
 
 @dataclass(frozen=True)
+class PortForward:
+    """A destination NAT entry (config.xml nat/rule). origin is always "nat"."""
+
+    uuid: str
+    sequence: str
+    enabled: bool
+    nordr: bool  # a "no redirect" exemption, not a forward
+    interfaces: tuple[str, ...]
+    ipprotocol: str
+    protocol: str
+    source: str
+    source_not: bool
+    source_port: str
+    destination: str
+    destination_not: bool
+    destination_port: str
+    target: str
+    local_port: str
+    rule_link: str  # "auto" = OPNsense adds its own pass rule, "registered" = a filter rule, "manual" = none
+    reflection: str
+    log: bool
+    description: str
+    origin: str = "nat"
+
+    def applies_to_wan(self) -> bool:
+        return not self.interfaces or "wan" in self.interfaces
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "uuid": self.uuid,
+            "sequence": self.sequence,
+            "interfaces": list(self.interfaces),
+            "ipprotocol": self.ipprotocol,
+            "protocol": self.protocol,
+            "source": self.source,
+            "source_not": self.source_not,
+            "source_port": self.source_port,
+            "destination": self.destination,
+            "destination_not": self.destination_not,
+            "destination_port": self.destination_port,
+            "target": self.target,
+            "local_port": self.local_port,
+            "rule_link": self.rule_link,
+            "reflection": self.reflection or "default",
+            "log": self.log,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
 class Finding:
     check: str
     severity: str
     text: str
-    rule: Rule
+    subject: Rule | PortForward
+
+    def output(self) -> dict[str, Any]:
+        key = "port_forward" if isinstance(self.subject, PortForward) else "rule"
+        return {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
 
 
 def parse_config(xml_text: str) -> Element:
@@ -134,8 +192,9 @@ def mvc_rules(root: Element) -> list[Rule]:
     return rules
 
 
-def _legacy_side(rule: Element, tag: str) -> tuple[str, bool, str]:
-    """(address, negated, port) of a legacy source or destination element."""
+def _side(rule: Element, tag: str, *, not_by_presence: bool) -> tuple[str, bool, str]:
+    """(address, negated, port) of a source or destination element. Legacy filter rules mark negation by the
+    presence of a <not/> child; the NAT model stores it as a 0/1 value."""
     side = rule.find(tag)
     if side is None:
         return "any", False, ""
@@ -146,7 +205,9 @@ def _legacy_side(rule: Element, tag: str) -> tuple[str, bool, str]:
     port = _text(side, "port").replace("-any", "-65535")
     if port.startswith("any-"):
         port = "1-" + port[4:]
-    return address, side.find("not") is not None, port
+    negation = side.find("not")
+    negated = negation is not None and (not_by_presence or (negation.text or "").strip() == "1")
+    return address, negated, port
 
 
 def _legacy_flag(rule: Element, tag: str) -> bool:
@@ -159,8 +220,8 @@ def legacy_rules(root: Element) -> list[Rule]:
     (26.7 source). Built from that source and not yet confirmed on real data."""
     rules = []
     for index, el in enumerate(root.findall(_LEGACY_RULES), start=1):
-        source, source_not, source_port = _legacy_side(el, "source")
-        dest, dest_not, dest_port = _legacy_side(el, "destination")
+        source, source_not, source_port = _side(el, "source", not_by_presence=True)
+        dest, dest_not, dest_port = _side(el, "destination", not_by_presence=True)
         rules.append(
             Rule(
                 origin="legacy",
@@ -188,6 +249,122 @@ def legacy_rules(root: Element) -> list[Rule]:
     return rules
 
 
+def port_forwards(root: Element) -> list[PortForward]:
+    """Port forwards (destination NAT, config.xml nat/rule) as the 26.7 DNat model stores them. Layout confirmed
+    on the lab; the pass mode of an older stored form (associated-rule-id "pass" or a rule id) is from OPNsense's
+    source."""
+    forwards = []
+    for index, el in enumerate(root.findall(_NAT_RULES), start=1):
+        source, source_not, source_port = _side(el, "source", not_by_presence=False)
+        dest, dest_not, dest_port = _side(el, "destination", not_by_presence=False)
+        linked = _text(el, "associated-rule-id", 40)
+        mode = _text(el, "pass", 10) or ("pass" if linked == "pass" else "rule" if linked else "")
+        rule_link = {"pass": "auto", "rule": "registered"}.get(mode, "manual")
+        forwards.append(
+            PortForward(
+                uuid=clean_text(el.get("uuid", ""), 36),
+                sequence=_text(el, "sequence", 10) or str(index),
+                enabled=not _legacy_flag(el, "disabled"),
+                nordr=_legacy_flag(el, "nordr"),
+                interfaces=tuple(
+                    clean_text(i.strip(), 20) for i in (el.findtext("interface") or "").split(",") if i.strip()
+                ),
+                ipprotocol=_text(el, "ipprotocol", 10),
+                protocol=_text(el, "protocol", 20).upper() or "ANY",
+                source=source,
+                source_not=source_not,
+                source_port=source_port,
+                destination=dest,
+                destination_not=dest_not,
+                destination_port=dest_port,
+                target=_text(el, "target", 60),
+                local_port=_text(el, "local-port", 20),
+                rule_link=rule_link,
+                reflection=_text(el, "natreflection", 10),
+                log=_legacy_flag(el, "log"),
+                description=_text(el, "descr"),
+            )
+        )
+    return forwards
+
+
+def _address_kind(value: str, negated: bool) -> str:
+    """any (including everything-except-X), host, network or alias (a name that is not resolved here)."""
+    if negated or value in ("", "any"):
+        return "any"
+    if value == "(self)" or _INTERFACE_ADDRESS.match(value):
+        return "host" if value.endswith("ip") or value == "(self)" else "network"
+    try:
+        network = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return "alias"
+    return "host" if network.prefixlen == network.max_prefixlen else "network"
+
+
+def _port_kind(value: str) -> str:
+    """any, specific (number or range) or named (a service name or alias that is not resolved here)."""
+    if value in ("", "any", "1-65535"):
+        return "any"
+    return "specific" if re.fullmatch(r"\d{1,5}(-\d{1,5})?", value) else "named"
+
+
+_WAN_PASS_TEXTS = {
+    ("any", "any"): ("high", "Pass rule on the WAN accepts traffic from any source on any port."),
+    ("any", "specific"): ("medium", "Pass rule on the WAN accepts traffic from any source on specific ports."),
+    ("any", "named"): ("medium", "Pass rule on the WAN accepts traffic from any source on a named port or alias "
+                                 "(not resolved here)."),
+}
+
+
+def check_wan_pass_rule(rules: list[Rule]) -> list[Finding]:
+    """Enabled pass rules that apply to the WAN and are not outbound-only. A source alias is never resolved:
+    it is reported as unverified."""
+    findings = []
+    for rule in rules:
+        if not (rule.enabled and rule.action == "pass" and rule.direction != "out" and rule.applies_to_wan()):
+            continue
+        source = _address_kind(rule.source, rule.source_not)
+        port = _port_kind(rule.destination_port)
+        if source == "any":
+            severity, text = _WAN_PASS_TEXTS[("any", port)]
+        elif source == "alias":
+            severity, text = ("medium", "Pass rule on the WAN with a source alias (contents not resolved here): "
+                                        "check that it limits the source.")
+        elif source == "host" and port != "any":
+            severity, text = "info", "Pass rule on the WAN limited to one source address and specific ports."
+        else:
+            severity, text = "low", "Pass rule on the WAN limited to a specific source."
+        findings.append(Finding("wan_pass_rule", severity, text, rule))
+    return findings
+
+
+def check_port_forward(forwards: list[PortForward]) -> list[Finding]:
+    """Enabled port forwards (exemptions skipped). On the WAN the severity follows who may connect and whether
+    OPNsense adds the pass rule itself (an automatic pass rule is not in the rules list)."""
+    findings = []
+    for pf in forwards:
+        if not pf.enabled or pf.nordr:
+            continue
+        if not pf.applies_to_wan():
+            findings.append(Finding("port_forward", "info",
+                                    "Port forward on an internal interface: a redirect, not an exposure.", pf))
+            continue
+        source = _address_kind(pf.source, pf.source_not)
+        if source == "any" and pf.rule_link == "auto":
+            severity, text = "high", ("Port forward on the WAN from any source with an automatic pass rule: it "
+                                      "opens the port without a filter rule in the rules list.")
+        elif source == "any":
+            severity, text = "medium", ("Port forward on the WAN from any source: the matching filter rule is "
+                                        "separate, check it.")
+        elif source == "alias":
+            severity, text = "medium", ("Port forward on the WAN with a source alias (contents not resolved "
+                                        "here): check that it limits the source.")
+        else:
+            severity, text = "low", "Port forward on the WAN limited to a specific source."
+        findings.append(Finding("port_forward", severity, text, pf))
+    return findings
+
+
 def check_pass_rule_logging_off(rules: list[Rule]) -> list[Finding]:
     """An enabled pass rule without logging leaves no trace of the traffic it allows. On the WAN that matters
     most; on internal interfaces it is usually a deliberate choice, so it is reported as information."""
@@ -208,7 +385,12 @@ def check_pass_rule_logging_off(rules: list[Rule]) -> list[Finding]:
     return findings
 
 
-CHECKS = (("pass_rule_logging_off", check_pass_rule_logging_off),)
+RULE_CHECKS = (
+    ("pass_rule_logging_off", check_pass_rule_logging_off),
+    ("wan_pass_rule", check_wan_pass_rule),
+)
+NAT_CHECKS = (("port_forward", check_port_forward),)
+CHECKS = RULE_CHECKS + NAT_CHECKS
 
 
 def _revision(root: Element) -> dict[str, str]:
@@ -231,9 +413,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     new_rules = mvc_rules(root)
     old_rules = legacy_rules(root)
     rules = new_rules + old_rules
+    forwards = port_forwards(root)
     findings = sorted(
-        (f for _, check in CHECKS for f in check(rules)),
-        key=lambda f: (_SEVERITY_ORDER[f.severity], f.rule.origin, f.rule.sequence.zfill(10)),
+        [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
+        + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)],
+        key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
     for f in findings:
@@ -244,14 +428,15 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "rules_analysed": len(rules),
             "mvc_rules": len(new_rules),
             "legacy_rules": len(old_rules),
+            "port_forwards": len(forwards),
+            "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
+                             "rules": len(root.findall("nat/outbound/rule"))},
+            "one_to_one_nat_rules": len(root.findall("nat/onetoone")),
             "not_analysed": list(_NOT_ANALYSED),
             "checks_run": [name for name, _ in CHECKS],
             **({"warning": _LEGACY_WARNING} if old_rules else {}),
         },
         "finding_counts": counts,
         "findings_returned": min(len(findings), max_findings),
-        "findings": [
-            {"check": f.check, "severity": f.severity, "text": f.text, "rule": f.rule.summary()}
-            for f in findings[:max_findings]
-        ],
+        "findings": [f.output() for f in findings[:max_findings]],
     }

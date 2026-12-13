@@ -20,6 +20,13 @@ from .sanitize import clean_text
 _MVC_RULES = "OPNsense/Firewall/Filter/rules/rule"
 _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
+_NOT_ANALYSED = (
+    "legacy-style filter rules", "NAT port forwards and outbound NAT", "automatic rules", "all non-rule settings",
+)
+_LEGACY_WARNING = (
+    "Legacy-style filter rules exist and were not analysed: a result without findings does not mean the "
+    "rule set is clean."
+)
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
@@ -34,27 +41,40 @@ class Rule:
     enabled: bool
     action: str
     interfaces: tuple[str, ...]
+    interface_not: bool
     direction: str
     ipprotocol: str
     protocol: str
     source: str
+    source_not: bool
     source_port: str
     destination: str
+    destination_not: bool
     destination_port: str
     log: bool
     description: str
+
+    def applies_to_wan(self) -> bool:
+        """Does the rule apply to the WAN? A rule with no interface (floating) applies to all of them, and an
+        inverted interface list applies to every interface not in the list."""
+        if not self.interfaces:
+            return True
+        return ("wan" not in self.interfaces) if self.interface_not else ("wan" in self.interfaces)
 
     def summary(self) -> dict[str, Any]:
         return {
             "uuid": self.uuid,
             "sequence": self.sequence,
             "interfaces": list(self.interfaces),
+            "interface_not": self.interface_not,
             "direction": self.direction,
             "ipprotocol": self.ipprotocol,
             "protocol": self.protocol,
             "source": self.source,
+            "source_not": self.source_not,
             "source_port": self.source_port,
             "destination": self.destination,
+            "destination_not": self.destination_not,
             "destination_port": self.destination_port,
             "description": self.description,
         }
@@ -79,6 +99,10 @@ def _text(rule: Element, tag: str, limit: int = _TEXT_MAX) -> str:
     return clean_text((rule.findtext(tag) or "").strip(), limit)
 
 
+def _flag(rule: Element, tag: str) -> bool:
+    return (rule.findtext(tag) or "").strip() == "1"
+
+
 def mvc_rules(root: Element) -> list[Rule]:
     rules = []
     for el in root.findall(_MVC_RULES):
@@ -92,14 +116,17 @@ def mvc_rules(root: Element) -> list[Rule]:
                 enabled=(el.findtext("enabled") or "").strip() == "1",
                 action=_text(el, "action", 10).lower(),
                 interfaces=interfaces,
+                interface_not=_flag(el, "interfacenot"),
                 direction=_text(el, "direction", 10),
                 ipprotocol=_text(el, "ipprotocol", 10),
                 protocol=_text(el, "protocol", 20),
                 source=_text(el, "source_net") or "any",
+                source_not=_flag(el, "source_not"),
                 source_port=_text(el, "source_port"),
                 destination=_text(el, "destination_net") or "any",
+                destination_not=_flag(el, "destination_not"),
                 destination_port=_text(el, "destination_port"),
-                log=(el.findtext("log") or "").strip() == "1",
+                log=_flag(el, "log"),
                 description=_text(el, "description"),
             )
         )
@@ -116,7 +143,7 @@ def check_pass_rule_logging_off(rules: list[Rule]) -> list[Finding]:
     findings = []
     for rule in rules:
         if rule.enabled and rule.action == "pass" and not rule.log:
-            wan = "wan" in rule.interfaces
+            wan = rule.applies_to_wan()
             findings.append(
                 Finding(
                     "pass_rule_logging_off",
@@ -151,6 +178,7 @@ def _revision(root: Element) -> dict[str, str]:
 def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     root = parse_config(xml_text)
     rules = mvc_rules(root)
+    legacy = legacy_rule_count(root)
     findings = sorted(
         (f for _, check in CHECKS for f in check(rules)),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.rule.sequence.zfill(10)),
@@ -162,8 +190,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         "revision": _revision(root),
         "coverage": {
             "rules_analysed": len(rules),
-            "legacy_rules_not_analysed": legacy_rule_count(root),
+            "legacy_rules_not_analysed": legacy,
+            "filter_rules_complete": legacy == 0,
+            "not_analysed": list(_NOT_ANALYSED),
             "checks_run": [name for name, _ in CHECKS],
+            **({"warning": _LEGACY_WARNING} if legacy else {}),
         },
         "finding_counts": counts,
         "findings_returned": min(len(findings), max_findings),

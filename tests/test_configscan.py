@@ -4,11 +4,11 @@ from opnsense_mcp import configscan
 
 
 def rule(uuid, *, interface="wan", action="pass", log="0", enabled="1", seq="1", descr="d", source="any",
-         dest="wanip", port="8081", proto="TCP", direction="in"):
+         dest="wanip", port="8081", proto="TCP", direction="in", inot="0", snot="0", dnot="0"):
     return (f'<rule uuid="{uuid}"><enabled>{enabled}</enabled><sequence>{seq}</sequence><action>{action}</action>'
-            f"<interface>{interface}</interface><direction>{direction}</direction><ipprotocol>inet</ipprotocol>"
-            f"<protocol>{proto}</protocol><source_net>{source}</source_net><source_port></source_port>"
-            f"<destination_net>{dest}</destination_net><destination_port>{port}</destination_port>"
+            f"<interfacenot>{inot}</interfacenot><interface>{interface}</interface><direction>{direction}</direction><ipprotocol>inet</ipprotocol>"
+            f"<protocol>{proto}</protocol><source_net>{source}</source_net><source_not>{snot}</source_not><source_port></source_port>"
+            f"<destination_net>{dest}</destination_net><destination_not>{dnot}</destination_not><destination_port>{port}</destination_port>"
             f"<log>{log}</log><description>{descr}</description></rule>")
 
 
@@ -30,8 +30,10 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
         + rule("u5", action="block", seq="114")  # block: not this check
     )
     out = configscan.review(xml)
-    assert out["coverage"] == {"rules_analysed": 5, "legacy_rules_not_analysed": 0,
-                               "checks_run": ["pass_rule_logging_off"]}
+    cov = out["coverage"]
+    assert (cov["rules_analysed"], cov["legacy_rules_not_analysed"], cov["filter_rules_complete"]) == (5, 0, True)
+    assert cov["checks_run"] == ["pass_rule_logging_off"] and "warning" not in cov
+    assert any("NAT" in item for item in cov["not_analysed"])
     assert out["finding_counts"] == {"medium": 1, "info": 1}
     first, second = out["findings"]
     assert (first["severity"], first["rule"]["uuid"], first["rule"]["source"]) == ("medium", "u2", "192.168.91.1")
@@ -52,7 +54,9 @@ def test_multiple_interfaces_and_text_cleaning():
 def test_legacy_rules_are_counted_not_analysed():
     xml = config(rule("u1", log="1"), legacy="<rule><type>pass</type><interface>wan</interface></rule>" * 2)
     out = configscan.review(xml)
-    assert out["coverage"]["legacy_rules_not_analysed"] == 2 and out["findings"] == []
+    cov = out["coverage"]
+    assert cov["legacy_rules_not_analysed"] == 2 and out["findings"] == []
+    assert cov["filter_rules_complete"] is False and "not mean the rule set is clean" in cov["warning"]
 
 
 def test_max_findings_caps_the_list_but_not_the_counts():
@@ -76,3 +80,15 @@ def test_missing_revision_and_odd_time_do_not_crash():
     assert out["revision"] == {"time": "", "username": "", "description": ""}
     odd = configscan.review("<opnsense><revision><time>9e99</time></revision></opnsense>")
     assert odd["revision"]["time"] == ""
+
+
+def test_negation_flags_drive_severity_and_are_shown():
+    # pass on "every interface except lan" applies to the WAN
+    out = configscan.review(config(rule("u1", interface="lan", inot="1", source="192.168.91.1", snot="1", dnot="1")))
+    f = out["findings"][0]
+    assert f["severity"] == "medium"
+    assert (f["rule"]["interface_not"], f["rule"]["source_not"], f["rule"]["destination_not"]) == (True, True, True)
+    # inverted list that includes the WAN does not apply to it
+    assert configscan.review(config(rule("u2", interface="wan", inot="1")))["findings"][0]["severity"] == "info"
+    # a floating rule (no interface) applies to the WAN too
+    assert configscan.review(config(rule("u3", interface="")))["findings"][0]["severity"] == "medium"

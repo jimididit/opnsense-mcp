@@ -330,3 +330,38 @@ def test_wide_open_pass_legacy_rules_and_older_alias_form():
     found = {f["rule"]["description"]: f["severity"] for f in out["findings"] if f["check"] == "wide_open_pass"}
     assert found == {"Allow to internet": "info", "no block": "medium"}
     assert out["coverage"]["aliases_read"] == 1
+
+
+def test_wide_open_pass_lists_earlier_exceptions_like_the_trusted_vlan():
+    xml = config(
+        rule("to_mgmt", interface="opt2", seq="1", source="opt2", dest="opt8", port="", proto="any", descr="to MGMT")
+        + rule("to_fw", interface="opt2", seq="2", source="opt2", dest="(self)", port="", proto="any", descr="to FW")
+        + block_rule("blk", "opt2", 3, "RFC1918") + open_rule("internet", "opt2", 4),
+        extra=ALIASES,
+    )
+    out = configscan.review(xml)
+    finding = next(f for f in out["findings"] if f["check"] == "wide_open_pass")
+    assert finding["severity"] == "info" and "specific destinations listed" in finding["text"]
+    assert [e["destination"] for e in finding["detail"]["earlier_exceptions"]] == ["opt8", "(self)"]
+
+
+def test_wide_open_pass_rates_port_limited_any_destination_rules():
+    xml = config(
+        rule("web", interface="opt4", seq="1", source="opt4", dest="any", port="443", proto="TCP")
+        + rule("ntp", interface="opt4", seq="2", source="opt4", dest="any", port="123", proto="UDP")
+        + block_rule("blk", "opt5", 1, "RFC1918")
+        + rule("web5", interface="opt5", seq="2", source="opt5", dest="any", port="443", proto="TCP"),
+        extra=ALIASES,
+    )
+    out = configscan.review(xml)
+    assert isolation(out) == {"web": "low", "ntp": "low", "web5": "info"}
+    web = next(f for f in out["findings"] if f["rule"]["uuid"] == "web")
+    assert "specific protocols or ports" in web["text"] and web["rule"]["destination_port"] == "443"
+
+
+def test_wide_open_pass_skips_legacy_floating_rules_and_counts_them():
+    xml = config("", legacy=legacy(interface="opt2,opt3", dest="<any/>", protocol="", extra="<floating>yes</floating>")
+                 + legacy(interface="opt2", dest="<any/>", protocol="", descr="normal"))
+    out = configscan.review(xml)
+    found = [f["rule"]["description"] for f in out["findings"] if f["check"] == "wide_open_pass"]
+    assert found == ["normal"] and out["coverage"]["floating_rules_skipped"] == 1

@@ -64,6 +64,7 @@ class Rule:
     destination_port: str
     log: bool
     description: str
+    floating: bool = False  # legacy floating rule (new-style floating rules have no interface)
 
     def applies_to_wan(self) -> bool:
         """Does the rule apply to the WAN? A rule with no interface (floating) applies to all of them, and an
@@ -283,6 +284,7 @@ def legacy_rules(root: Element) -> list[Rule]:
                 destination_port=dest_port,
                 log=_legacy_flag(el, "log"),
                 description=_text(el, "descr"),
+                floating=_legacy_flag(el, "floating"),
             )
         )
     return rules
@@ -413,7 +415,7 @@ def _covers_all_private(networks: list[Any]) -> bool:
 
 
 def _applies_to_interface_only(rule: Rule, interface: str) -> bool:
-    return not rule.interface_not and interface in rule.interfaces
+    return not rule.floating and not rule.interface_not and interface in rule.interfaces
 
 
 def _order_key(rule: Rule) -> int:
@@ -424,13 +426,20 @@ def _from_whole_interface(rule: Rule, interface: str) -> bool:
     return not rule.source_not and rule.source in ("any", interface) and not rule.source_port
 
 
-def _is_any_to_any(rule: Rule, interface: str) -> bool:
+def _is_pass_from_interface(rule: Rule, interface: str) -> bool:
     return (
         rule.action == "pass" and rule.enabled and rule.direction in ("in", "any", "")
         and _from_whole_interface(rule, interface)
-        and rule.destination == "any" and not rule.destination_not and not rule.destination_port
-        and rule.protocol.upper() == "ANY"
     )
+
+
+def _is_any_destination(rule: Rule) -> bool:
+    """Destination any (not negated), on any protocol and port or limited to some."""
+    return rule.destination == "any" and not rule.destination_not
+
+
+def _is_unrestricted(rule: Rule) -> bool:
+    return not rule.destination_port and rule.protocol.upper() == "ANY"
 
 
 def _is_private_block(rule: Rule, interface: str) -> bool:
@@ -442,10 +451,11 @@ def _is_private_block(rule: Rule, interface: str) -> bool:
 
 
 def check_wide_open_pass(rules: list[Rule], known: dict[str, Alias]) -> list[Finding]:
-    """For each non-WAN interface, find enabled pass rules from the interface to any destination on any
-    protocol and port. IPv4: look at the enabled block rules earlier on the same interface and see whether
-    together they cover 10/8, 172.16/12 and 192.168/16. Rules are ordered within one kind (new-style by
-    sequence, legacy by list position); floating rules are not analysed."""
+    """For each non-WAN interface, find enabled pass rules from the interface to any destination (any protocol
+    and port, or limited to some). IPv4: look at the enabled block rules earlier on the same interface and see
+    whether together they cover 10/8, 172.16/12 and 192.168/16; earlier pass rules to specific destinations are
+    listed because they are exceptions. Rules are ordered within one kind (new-style by sequence, legacy by list
+    position); floating rules are not analysed."""
     findings = []
     interfaces = sorted({i for r in rules if not r.interface_not for i in r.interfaces if i != "wan"})
     for origin in ("mvc", "legacy"):
@@ -453,11 +463,15 @@ def check_wide_open_pass(rules: list[Rule], known: dict[str, Alias]) -> list[Fin
             ordered = sorted((r for r in rules if r.origin == origin and _applies_to_interface_only(r, interface)),
                              key=_order_key)
             blocks: list[Rule] = []
+            exceptions: list[Rule] = []
             for rule in ordered:
                 if _is_private_block(rule, interface):
                     blocks.append(rule)
                     continue
-                if not _is_any_to_any(rule, interface):
+                if not _is_pass_from_interface(rule, interface):
+                    continue
+                if not _is_any_destination(rule):
+                    exceptions.append(rule)
                     continue
                 if rule.ipprotocol == "inet6":
                     findings.append(Finding(
@@ -465,11 +479,13 @@ def check_wide_open_pass(rules: list[Rule], known: dict[str, Alias]) -> list[Fin
                         "IPv6 pass rule to any destination: isolation between networks is not analysed for IPv6.",
                         rule))
                     continue
-                findings.append(_isolation_finding(rule, interface, blocks, known))
+                findings.append(_isolation_finding(rule, interface, blocks, exceptions, known))
     return findings
 
 
-def _isolation_finding(rule: Rule, interface: str, blocks: list[Rule], known: dict[str, Alias]) -> Finding:
+def _isolation_finding(
+    rule: Rule, interface: str, blocks: list[Rule], exceptions: list[Rule], known: dict[str, Alias]
+) -> Finding:
     networks: list[Any] = []
     unresolved: set[str] = set()
     for block in blocks:
@@ -481,16 +497,29 @@ def _isolation_finding(rule: Rule, interface: str, blocks: list[Rule], known: di
                            for b in blocks],
         "private_ranges_covered": [str(p) for p in _PRIVATE_RANGES if any(p.subnet_of(n) for n in networks)],
         "unresolved_aliases": sorted(unresolved),
+        "earlier_exceptions": [
+            {"sequence": e.sequence, "destination": e.destination, "destination_port": e.destination_port,
+             "description": e.description}
+            for e in exceptions[:10]
+        ],
     }
+    full = _is_unrestricted(rule)
     if _covers_all_private(networks):
-        severity, text = "info", ("Pass rule to any destination: earlier block rules on this interface cover all "
-                                  "private ranges, so IPv4 isolation holds.")
+        severity = "info"
+        text = ("Pass rule to any destination: earlier block rules on this interface cover all private ranges, "
+                "so this rule cannot reach them.")
+        if exceptions:
+            text += " Earlier pass rules on this interface allow the specific destinations listed."
     elif interface == "lan":
         severity, text = "low", ("Pass rule from the LAN to any destination, without block rules for all private "
                                  "ranges before it: expected for an admin network.")
-    elif not blocks:
+    elif not blocks and full:
         severity, text = "medium", ("Pass rule to any destination with no block rule before it on this interface: "
                                     "this network can reach every other internal network and the firewall.")
+    elif not blocks:
+        severity, text = "low", ("Pass rule to any destination on specific protocols or ports, with no block rule "
+                                 "before it on this interface: those ports are reachable on every other internal "
+                                 "network and the firewall.")
     else:
         severity, text = "low", ("Pass rule to any destination: earlier block rules do not cover all private "
                                  "ranges, or use an alias that is not resolved here.")
@@ -649,6 +678,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "wan_interfaces_assumed": list(_WAN_IDENTIFIERS),
             "wan_interface_found": bool(wans),
             "aliases_read": len(known_aliases),
+            "floating_rules_skipped": sum(1 for r in rules if r.floating or not r.interfaces),
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
                              "rules": len(root.findall("nat/outbound/rule"))},

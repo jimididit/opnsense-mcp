@@ -192,13 +192,14 @@ class Aggregator:
 
 @dataclass
 class PassReview:
-    """Counts allowed (pass) traffic: inbound on WAN devices, per rule, and outbound by internal host.
+    """Counts allowed (pass) traffic: inbound on WAN devices, per rule, to the firewall, and outbound by host.
 
     A pass line is logged once per connection (when pf creates the state), unlike block lines, which are one
     per packet. pf logs a pass only for rules with logging enabled, so absence of a pass line proves nothing.
     """
 
     wan_devices: frozenset[str]
+    firewall_addrs: frozenset[str] = frozenset()
     scanned: int = 0
     parsed: int = 0
     unparsed: int = 0
@@ -210,6 +211,7 @@ class PassReview:
     wan_in_rules: Counter[str] = field(default_factory=Counter)
     rules: Counter[tuple[str, str, str]] = field(default_factory=Counter)  # (rid, interface, direction)
     rule_numbers: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
+    to_firewall: Counter[str] = field(default_factory=Counter)
     hosts: Counter[str] = field(default_factory=Counter)
     host_dsts: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     host_ports: dict[str, set[tuple[str, int]]] = field(default_factory=lambda: defaultdict(set))
@@ -239,6 +241,8 @@ class PassReview:
             self.wan_in_sources[packet.src] += 1
             self.wan_in_flows[flow] += 1
             self.wan_in_rules[packet.rid] += 1
+        elif packet.dst in self.firewall_addrs:
+            self.to_firewall[packet.src] += 1  # management traffic: GUI, DNS, NTP to the firewall itself
         else:
             self.hosts[packet.src] += 1
             self.host_dsts[packet.src].add(packet.dst)
@@ -268,6 +272,7 @@ class PassReview:
             "passes_by_rule": [
                 {**rule_row(rid, c), "interface": i, "direction": d} for (rid, i, d), c in _top(self.rules, top_n)
             ],
+            "to_firewall": [{"src": s, "connections": c} for s, c in _top(self.to_firewall, top_n)],
             "outbound_by_host": [
                 {
                     "src": h,

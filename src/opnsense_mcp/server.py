@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from collections.abc import Callable
@@ -373,13 +374,21 @@ _LABEL_MAX = 80
 _PASS_CAVEATS = (
     "pf logs a pass only for rules with logging enabled: a pass that is not in this log proves nothing.",
     "A pass line is one connection (logged when the state is created); a block line is one packet.",
-    "Outbound traffic is attributed to internal hosts through inbound passes on non-WAN interfaces.",
+    "Outbound traffic is attributed to internal hosts through inbound passes on non-WAN interfaces; passes to the "
+    "firewall's own addresses are listed separately as to_firewall. Not verified on a routed client in the lab.",
     "Rule numbers can change when the ruleset reloads; rules are identified by rid.",
 )
 
 
-def _wan_devices(api: OPNsenseAPI) -> frozenset[str]:
-    """Device names of the interface(s) whose identifier is 'wan' (from Status: Interfaces)."""
+def _address(value: Any) -> str | None:
+    try:
+        return str(ipaddress.ip_interface(str(value).split("%")[0]).ip)
+    except ValueError:
+        return None
+
+
+def _interface_roles(api: OPNsenseAPI) -> tuple[frozenset[str], frozenset[str]]:
+    """(WAN device names, the firewall's own addresses) from Status: Interfaces. WAN = identifier 'wan'."""
     data = _as_dict(api.call("interfaces_info"))
     rows = data.get("rows")
     if not isinstance(rows, list):
@@ -391,7 +400,15 @@ def _wan_devices(api: OPNsenseAPI) -> frozenset[str]:
     }
     if not devices:
         raise ApiError("no interface with identifier 'wan' found")
-    return frozenset(devices)
+    own: set[str] = set()
+    for row in rows:
+        if isinstance(row, dict):
+            for key in ("addr4", "addr6"):
+                values = row.get(key)
+                for value in values if isinstance(values, list) else [values]:
+                    if value and (address := _address(value)):
+                        own.add(address)
+    return frozenset(devices), frozenset(own)
 
 
 def _rule_labels(api: OPNsenseAPI) -> tuple[dict[str, str], str]:
@@ -399,14 +416,16 @@ def _rule_labels(api: OPNsenseAPI) -> tuple[dict[str, str], str]:
     try:
         data = api.call("firewall_log")
     except ApiError:
-        return {}, "unavailable"
+        return {}, "unavailable: live view refused or failed"
     if not isinstance(data, list):
-        return {}, "unavailable"
+        return {}, "unavailable: unexpected response shape"
     labels: dict[str, str] = {}
     for row in data:
         if isinstance(row, dict) and isinstance(row.get("rid"), str) and isinstance(row.get("label"), str):
             labels.setdefault(row["rid"], _LABEL_BAD.sub("?", row["label"])[:_LABEL_MAX])
-    return labels, "live view, last 1000 rows only" if labels else "unavailable"
+    if not labels:
+        return {}, "unavailable: live view rows carry no rid, or are empty"
+    return labels, "live view, last 1000 rows only"
 
 
 @mcp.tool()
@@ -416,8 +435,9 @@ def opn_log_pass_review(since_hours: int = 24, max_rows: int = 20_000, top_n: in
     Needs 'Diagnostics: Logs: Firewall: Plain View', 'Status: Interfaces' and, for rule labels,
     'Diagnostics: Logs: Firewall: Live View'. Aggregates only, no raw lines. Sections: `inbound_wan_passes`
     (traffic let in from the WAN: top sources, flows and rules), `passes_by_rule` (by rule id, interface and
-    direction), `outbound_by_host` (internal hosts, from inbound passes on non-WAN interfaces: connections,
-    distinct destination hosts and ports) and `outbound_top_flows`. The WAN is the interface whose identifier
+    direction), `to_firewall` (internal hosts talking to the firewall itself), `outbound_by_host` (internal hosts, from
+    inbound passes on non-WAN interfaces to other addresses: connections, distinct destination hosts and
+    ports) and `outbound_top_flows`. The WAN is the interface whose identifier
     is 'wan'. IMPORTANT limits are listed in `caveats`: pf logs a pass only for rules with logging enabled, so
     a missing pass is not evidence that none happened; pass counts are connections, not packets. `label` is
     the rule description from the firewall (admin-written, letters, digits and basic punctuation only, cut to
@@ -429,9 +449,9 @@ def opn_log_pass_review(since_hours: int = 24, max_rows: int = 20_000, top_n: in
     _check_int("max_rows", max_rows, 1, _SUMMARY_MAX_ROWS)
     _check_int("top_n", top_n, 1, _SUMMARY_MAX_TOP)
     api = _get_api()
-    wan = _wan_devices(api)
+    wan, own_addresses = _interface_roles(api)
     labels, label_source = _rule_labels(api)
-    review = PassReview(wan_devices=wan)
+    review = PassReview(wan_devices=wan, firewall_addrs=own_addresses)
     window = _scan_log(api, since_hours, max_rows, review.add)
     return {
         "window": window,

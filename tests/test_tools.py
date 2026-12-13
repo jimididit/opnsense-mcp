@@ -544,7 +544,8 @@ def test_log_summary_reports_requested_window_start(use_api, monkeypatch):
 
 
 def _iface_rows():
-    return {"rows": [_iface(identifier="wan", device="em0"), _iface(identifier="lan", device="em1")]}
+    return {"rows": [_iface(identifier="wan", device="em0"),
+                     _iface(identifier="lan", device="em1", addr4="192.168.71.2/24")]}
 
 
 def _pass_router(log_rows, calls, live=None, ifaces=None, live_status=200):
@@ -576,13 +577,14 @@ def test_pass_review_end_to_end(use_api):
     assert len(label) <= 80 and "<" not in label and "\n" not in label and label.startswith("TEMP ?b?mcp")
     assert out["label_source"].startswith("live view")
     assert any("logging enabled" in c for c in out["caveats"])
-    assert out["outbound_by_host"][0]["src"] == "192.168.71.1"
+    assert out["to_firewall"] == [{"src": "192.168.71.1", "connections": 1}]
+    assert out["outbound_by_host"] == []
 
 
 def test_pass_review_labels_optional(use_api):
     use_api(_pass_router([_row(1, line=lines.LINE_USER_RULE_ALLOWED)], [], live_status=403))
     out = server.opn_log_pass_review()
-    assert out["label_source"] == "unavailable"
+    assert out["label_source"].startswith("unavailable")
     assert out["inbound_wan_passes"]["top_rules"][0]["label"] == ""
 
 
@@ -615,3 +617,17 @@ def test_log_scans_never_send_row_count_zero(use_api):
     use_api(lambda r: log(r) if r.url.path.endswith("filter") else httpx.Response(200, json={"rows": []}))
     server.opn_log_summary(max_rows=1)
     assert bodies and all(b["rowCount"] >= 1 for b in bodies)
+
+
+def test_pass_review_splits_firewall_bound_and_outbound(use_api):
+    to_internet = lines.LINE_TCP_ALLOWED.replace("192.168.71.2,", "93.184.216.34,", 1).replace(",443,", ",80,", 1)
+    rows = [_row(1, line=lines.LINE_TCP_ALLOWED), _row(2, line=to_internet)]
+    ifaces = {"rows": [_iface(identifier="wan", device="em0", addr4="192.168.91.128/24"),
+                       _iface(identifier="lan", device="em1", addr4="192.168.71.2/24", addr6=["fe80::1%em1/64"])]}
+    use_api(_pass_router(rows, [], ifaces=ifaces))
+    out = server.opn_log_pass_review()
+    assert out["to_firewall"] == [{"src": "192.168.71.1", "connections": 1}]
+    assert out["outbound_by_host"] == [
+        {"src": "192.168.71.1", "connections": 1, "distinct_dst_hosts": 1, "distinct_dst_ports": 1}
+    ]
+    assert out["outbound_top_flows"][0]["dst"] == "93.184.216.34"

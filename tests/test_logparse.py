@@ -110,7 +110,7 @@ def _wan_in(src="203.0.113.9", dport=8080, rid="d191b456-8052-4b5f-83f0-41a37263
 
 
 def test_pass_review_sections():
-    review = logparse.PassReview(wan_devices=frozenset({"em0"}))
+    review = logparse.PassReview(wan_devices=frozenset({"em0"}), firewall_addrs=frozenset({"192.168.71.2"}))
     t = "2026-12-13T05:00:00"
     review.add(t, _wan_in())
     review.add(t, _wan_in())
@@ -129,9 +129,8 @@ def test_pass_review_sections():
     assert wan["top_rules"][0] == {
         "rid": "d191b456-8052-4b5f-83f0-41a3726341f0", "label": "TEMP test", "rulenrs": [77], "connections": 3,
     }
-    assert out["outbound_by_host"] == [
-        {"src": "192.168.71.1", "connections": 1, "distinct_dst_hosts": 1, "distinct_dst_ports": 1}
-    ]
+    assert out["to_firewall"] == [{"src": "192.168.71.1", "connections": 1}]
+    assert out["outbound_by_host"] == []
     assert {(r["interface"], r["direction"]) for r in out["passes_by_rule"]} == {
         ("em0", "in"), ("em1", "in"), ("em0", "out")
     }

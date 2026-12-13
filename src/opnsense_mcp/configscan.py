@@ -23,6 +23,7 @@ _MVC_RULES = "OPNsense/Firewall/Filter/rules/rule"
 _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
 _NAT_RULES = "nat/rule"
+_WAN_IDENTIFIERS = ("wan",)
 _NOT_ANALYSED = ("outbound NAT rules", "1:1 NAT rules", "automatic rules", "all non-rule settings")
 _LEGACY_WARNING = (
     "Legacy-style filter rules were read with a parser built from OPNsense's own source and not yet confirmed "
@@ -137,14 +138,29 @@ class PortForward:
 
 
 @dataclass(frozen=True)
+class WanInterface:
+    """The WAN interface's two address-blocking settings. A box that is not ticked has no element at all."""
+
+    identifier: str
+    block_private: bool
+    block_bogons: bool
+    sequence: str = "0"
+    origin: str = "interface"
+
+    def summary(self) -> dict[str, Any]:
+        return {"identifier": self.identifier, "block_private": self.block_private,
+                "block_bogons": self.block_bogons}
+
+
+@dataclass(frozen=True)
 class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward
+    subject: Rule | PortForward | WanInterface
 
     def output(self) -> dict[str, Any]:
-        key = "port_forward" if isinstance(self.subject, PortForward) else "rule"
+        key = {PortForward: "port_forward", WanInterface: "interface"}.get(type(self.subject), "rule")
         return {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
 
 
@@ -295,6 +311,35 @@ def port_forwards(root: Element) -> list[PortForward]:
     return forwards
 
 
+def wan_interfaces(root: Element) -> list[WanInterface]:
+    """The interface(s) treated as the WAN (identifier `wan` only) when present and enabled. Layout confirmed on
+    the lab: blockpriv and blockbogons are "1" when ticked and the element is absent or "0" when not."""
+    found = []
+    for identifier in _WAN_IDENTIFIERS:
+        el = root.find(f"interfaces/{identifier}")
+        if el is None:
+            continue
+        enable = el.find("enable")
+        if enable is None or (enable.text or "").strip() == "0":
+            continue
+        found.append(WanInterface(identifier, _legacy_flag(el, "blockpriv"), _legacy_flag(el, "blockbogons")))
+    return found
+
+
+def check_wan_interface_blocking(interfaces: list[WanInterface]) -> list[Finding]:
+    findings = []
+    for wan in interfaces:
+        if not wan.block_bogons:
+            findings.append(Finding("wan_block_bogons", "medium", "The WAN interface does not block bogon networks.",
+                                    wan))
+        if not wan.block_private:
+            findings.append(Finding(
+                "wan_block_private", "low",
+                "The WAN interface does not block private networks (this can be intentional when the WAN sits "
+                "behind another router).", wan))
+    return findings
+
+
 def _address_kind(value: str, negated: bool) -> str:
     """any (including everything-except-X), host, network or alias (a name that is not resolved here)."""
     if negated or value in ("", "any"):
@@ -397,7 +442,11 @@ RULE_CHECKS = (
     ("wan_pass_rule", check_wan_pass_rule),
 )
 NAT_CHECKS = (("port_forward", check_port_forward),)
-CHECKS = RULE_CHECKS + NAT_CHECKS
+INTERFACE_CHECKS = (
+    ("wan_block_bogons", check_wan_interface_blocking),
+    ("wan_block_private", check_wan_interface_blocking),
+)
+CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS
 
 
 def _revision(root: Element) -> dict[str, str]:
@@ -421,9 +470,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     old_rules = legacy_rules(root)
     rules = new_rules + old_rules
     forwards = port_forwards(root)
+    wans = wan_interfaces(root)
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
-        + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)],
+        + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)]
+        + check_wan_interface_blocking(wans),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -435,7 +486,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "rules_analysed": len(rules),
             "mvc_rules": len(new_rules),
             "legacy_rules": len(old_rules),
-            "wan_interfaces_assumed": ["wan"],
+            "wan_interfaces_assumed": list(_WAN_IDENTIFIERS),
+            "wan_interface_found": bool(wans),
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
                              "rules": len(root.findall("nat/outbound/rule"))},

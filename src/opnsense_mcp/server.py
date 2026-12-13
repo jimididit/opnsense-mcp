@@ -546,7 +546,9 @@ def opn_config_review(
     port alias is never resolved and is reported as such); port forwards (destination NAT), rated by source and
     by whether OPNsense generates its own pass rule (`rule_link` auto or registered: none is stored in the
     config). Findings concern a `rule` or a `port_forward`.
-    Outbound NAT rules and 1:1 NAT are only counted.
+    The WAN interface (identifier wan) is checked for blocking bogon and private networks;
+    `coverage.wan_interface_found` says whether it was found and enabled. Outbound NAT rules and 1:1 NAT are
+    only counted.
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

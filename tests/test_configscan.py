@@ -37,7 +37,9 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     out = configscan.review(xml)
     cov = out["coverage"]
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
-    assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward"]
+    assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
+                                 "wan_block_private"]
+    assert cov["wan_interface_found"] is False
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
     assert (cov["port_forwards"], cov["one_to_one_nat_rules"]) == (0, 0)
     assert cov["wan_interfaces_assumed"] == ["wan"]
@@ -222,3 +224,34 @@ def test_port_forward_older_stored_form_and_negation_and_1to1_counts():
     assert forwards["fwd"]["port_forward"]["rule_link"] == "registered"
     assert out["coverage"]["one_to_one_nat_rules"] == 1
     assert out["coverage"]["outbound_nat"] == {"mode": "hybrid", "rules": 1}
+
+
+def iface(**tags):
+    return "<interfaces><wan><if>em0</if><ipaddr>dhcp</ipaddr>" + "".join(
+        f"<{k}>{v}</{k}>" for k, v in tags.items()) + "</wan><lan><enable>1</enable></lan></interfaces>"
+
+
+def wan_block_findings(out):
+    return {f["check"]: f["severity"] for f in out["findings"] if f["check"].startswith("wan_block")}
+
+
+def test_wan_blocking_settings_absent_element_means_off():
+    # layout as read from the lab: a WAN with neither box ticked has no blockpriv/blockbogons element at all
+    out = configscan.review(config("", extra=iface(enable="1")))
+    assert wan_block_findings(out) == {"wan_block_bogons": "medium", "wan_block_private": "low"}
+    assert out["coverage"]["wan_interface_found"] is True
+    only_bogons = configscan.review(config("", extra=iface(enable="1", blockpriv="0", blockbogons="1")))
+    assert wan_block_findings(only_bogons) == {"wan_block_private": "low"}
+    both = configscan.review(config("", extra=iface(enable="1", blockpriv="1", blockbogons="1")))
+    assert wan_block_findings(both) == {}
+    finding = out["findings"][0]
+    assert finding["interface"] == {"identifier": "wan", "block_private": False, "block_bogons": False}
+
+
+def test_wan_blocking_skips_disabled_or_missing_wan_and_says_so():
+    disabled = configscan.review(config("", extra=iface(enable="0")))
+    assert wan_block_findings(disabled) == {} and disabled["coverage"]["wan_interface_found"] is False
+    no_enable = configscan.review(config("", extra=iface()))
+    assert wan_block_findings(no_enable) == {} and no_enable["coverage"]["wan_interface_found"] is False
+    none_at_all = configscan.review(config("", extra="<interfaces><lan><enable>1</enable></lan></interfaces>"))
+    assert wan_block_findings(none_at_all) == {} and none_at_all["coverage"]["wan_interface_found"] is False

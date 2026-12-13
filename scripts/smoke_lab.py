@@ -32,16 +32,36 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LAB_HOST = "192.168.71.2"
 
 
+def _types(obj: dict[str, Any]) -> dict[str, str]:
+    """Type name of each value (no values)."""
+    return {k: type(v).__name__ for k, v in sorted(obj.items())}
+
+
+def _parse_args(pairs: list[str]) -> dict[str, Any]:
+    """key=value pairs; a value that parses as JSON is used as JSON, otherwise as a string."""
+    out: dict[str, Any] = {}
+    for pair in pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--arg needs key=value, got: {pair}")
+        try:
+            out[key] = json.loads(raw)
+        except ValueError:
+            out[key] = raw
+    return out
+
+
 def _shape(data: Any) -> dict[str, Any]:
     """Key names and list lengths only, one level down; no values except product_version."""
     if isinstance(data, list):
         out_list: dict[str, Any] = {"type": "list", "len": len(data)}
         if data and isinstance(data[0], dict):
             out_list["[0].keys"] = sorted(data[0])
+            out_list["[0] value types"] = _types(data[0])
         return out_list
     if not isinstance(data, dict):
         return {"type": type(data).__name__}
-    out: dict[str, Any] = {"top_level_keys": sorted(data)}
+    out: dict[str, Any] = {"top_level_keys": sorted(data), "top_level value types": _types(data)}
     for key, value in data.items():
         if isinstance(value, dict):
             out[f"{key}.keys"] = sorted(value)
@@ -52,6 +72,7 @@ def _shape(data: Any) -> dict[str, Any]:
             out[f"{key}.len"] = len(value)
             if value and isinstance(value[0], dict):
                 out[f"{key}[0].keys"] = sorted(value[0])
+                out[f"{key}[0] value types"] = _types(value[0])
     product = data.get("product")
     out["product.product_version"] = product.get("product_version") if isinstance(product, dict) else None
     out["product_version (top level)"] = data.get("product_version")
@@ -69,10 +90,13 @@ def main() -> int:
     parser.add_argument("tool", nargs="?")
     parser.add_argument("--endpoint", help="registered endpoint name to probe instead of a tool")
     parser.add_argument("args", nargs="?", default="{}", help="tool arguments as a JSON object")
+    parser.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE",
+                        help="tool input, or JSON body with --endpoint; repeatable; JSON values are parsed")
     parser.add_argument("--env", type=Path, default=REPO_ROOT / ".env", help="path to the .env file")
     ns = parser.parse_args()
     if bool(ns.tool) == bool(ns.endpoint):
         parser.error("give either a tool name or --endpoint NAME")
+    call_args = {**json.loads(ns.args), **_parse_args(ns.arg)}
 
     try:
         config = load_config(dotenv_path=ns.env)
@@ -88,9 +112,9 @@ def main() -> int:
     server._api = OPNsenseAPI(config)
     try:
         if ns.endpoint:
-            out = _shape(server._api.call(ns.endpoint))
+            out = _shape(server._api.call(ns.endpoint, json=call_args or None))
         else:
-            out = asyncio.run(_run(ns.tool, json.loads(ns.args)))
+            out = asyncio.run(_run(ns.tool, call_args))
     except Exception as exc:
         print(f"ERROR {type(exc).__name__}: {exc}")
         return 1

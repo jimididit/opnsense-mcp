@@ -5,6 +5,10 @@
 *apikey*
 *.key
 *.pem
+# Firewall config backups hold keys and hashes - never commit
+config-*.xml
+config.xml
+*.config.xml
 mcp-lab/
 
 # Python

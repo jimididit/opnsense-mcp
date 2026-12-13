@@ -27,3 +27,6 @@ build/
 
 # Internal Docs
 docs/
+# Agent instructions (development only)
+AGENTS.md
+CLAUDE.md

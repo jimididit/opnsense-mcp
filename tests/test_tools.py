@@ -193,3 +193,52 @@ def test_interface_stats_bad_shape(use_api):
     use_api(lambda r: httpx.Response(200, json={"statistics": []}))
     with pytest.raises(ac.ApiError):
         server.opn_interface_stats()
+
+
+def _log_row(n, **extra):
+    row = {"__timestamp__": f"2026-12-12T00:00:0{n}", "action": "block", "dir": "in", "interface": "em0",
+           "ipversion": "4", "protoname": "tcp", "src": "1.2.3.4", "srcport": "1234", "dst": "5.6.7.8",
+           "dstport": "22", "reason": "match", "rulenr": "100", "label": "Default deny",
+           "__digest__": "d", "ttl": "64", "id": "9"}
+    row.update(extra)
+    return row
+
+
+def test_firewall_log_limit_and_fields(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json=[_log_row(1), _log_row(2), _log_row(3), "junk"])
+
+    use_api(handler)
+    out = server.opn_firewall_log(limit=2)
+    assert seen == [("GET", "/api/diagnostics/firewall/log")]
+    assert (out["returned"], out["available"]) == (2, 3)
+    assert out["entries"][0]["src"] == "1.2.3.4" and out["entries"][0]["label"] == "Default deny"
+    assert "__digest__" not in out["entries"][0] and "ttl" not in out["entries"][0]
+
+
+def test_firewall_log_missing_fields_and_truncation(use_api):
+    use_api(lambda r: httpx.Response(200, json=[{"action": "pass", "label": "x" * 500}]))
+    e = server.opn_firewall_log()["entries"][0]
+    assert e["srcport"] == "" and len(e["label"]) == 200
+
+
+@pytest.mark.parametrize("bad", [0, 501, -1, True, "5"])
+def test_firewall_log_bad_limit(use_api, bad):
+    use_api(lambda r: httpx.Response(200, json=[]))
+    with pytest.raises(ValueError):
+        server.opn_firewall_log(limit=bad)
+
+
+def test_firewall_log_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_firewall_log()
+
+
+def test_firewall_log_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": []}))
+    with pytest.raises(ac.ApiError):
+        server.opn_firewall_log()

@@ -113,6 +113,30 @@ def _interface_shapes(root: Any) -> dict[str, Any]:
     return out
 
 
+_ALIAS_PATHS = ("OPNsense/Firewall/Alias/aliases/alias", "aliases/alias")
+
+
+def _alias_shapes(root: Any) -> dict[str, Any]:
+    """Alias layout for the isolation check: per location the count, and for each alias (first 20) the tag
+    names plus name, type, enabled and a short content preview (lab diagnostic only)."""
+    out: dict[str, Any] = {}
+    for path in _ALIAS_PATHS:
+        aliases = root.findall(path)
+        if not aliases:
+            continue
+        shown = []
+        for alias in aliases[:20]:
+            item: dict[str, Any] = {"uuid": alias.get("uuid", ""), "tags": [c.tag for c in alias]}
+            for child in alias:
+                if child.tag in {"name", "type", "enabled", "proto", "updatefreq", "counters", "description", "descr"}:
+                    item[child.tag] = (child.text or "")[:60]
+                elif child.tag in {"content", "address", "detail"}:
+                    item[child.tag] = (child.text or "")[:100]
+            shown.append(item)
+        out[path] = {"count": len(aliases), "first_aliases": shown}
+    return out
+
+
 def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
     """Shape of a raw XML body: size, content type, file name, root tag and the NAMES of its direct children.
     Never prints any element text, attribute or value."""
@@ -129,6 +153,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "child_tags": [child.tag for child in root],
         "rules": _rule_shapes(root),
         "interfaces": _interface_shapes(root),
+        "aliases": _alias_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

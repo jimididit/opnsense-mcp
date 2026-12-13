@@ -20,6 +20,8 @@ build/
 
 # Miscellaneous
 .cursor/
+.claude/worktrees/
+.claude/settings.local.json
 .cursorindexingignore
 .specstory/
 

@@ -164,6 +164,15 @@ _STATE_FIELDS = ("src_addr", "src_port", "dst_addr", "dst_port", "nat_addr", "na
                  "direction", "interface", "state", "age", "expires", "pkts", "bytes", "gateway", "label", "descr")
 
 
+def _state_value(value: Any) -> str | list[str]:
+    """None becomes ''; pkts/bytes pairs stay lists; everything else is a capped string."""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return [str(v)[:_MAX_LEN] for v in value]
+    return str(value)[:_MAX_LEN]
+
+
 @mcp.tool()
 def opn_pf_states(limit: int = 50) -> dict[str, Any]:
     """Current firewall (pf) connection states, first `limit` rows (1-500, default 50). Read-only.
@@ -177,9 +186,7 @@ def opn_pf_states(limit: int = 50) -> dict[str, Any]:
     rows = data.get("rows")
     if not isinstance(rows, list):
         raise ApiError("unexpected response shape")
-    entries = [
-        {k: str(row.get(k, ""))[:_MAX_LEN] for k in _STATE_FIELDS} for row in rows if isinstance(row, dict)
-    ][:limit]
+    entries = [{k: _state_value(row.get(k)) for k in _STATE_FIELDS} for row in rows if isinstance(row, dict)][:limit]
     return {"total": data.get("total", len(entries)), "returned": len(entries), "entries": entries}
 
 

@@ -270,6 +270,12 @@ def test_pf_states_ok(use_api):
     assert "id" not in out["entries"][0] and "flags" not in out["entries"][0]
 
 
+def test_pf_states_none_and_pairs(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": [_state(1, nat_addr=None, pkts=[8, 9], bytes=[1, 2])]}))
+    e = server.opn_pf_states()["entries"][0]
+    assert e["nat_addr"] == "" and e["pkts"] == ["8", "9"] and e["bytes"] == ["1", "2"]
+
+
 def test_pf_states_truncation(use_api):
     use_api(lambda r: httpx.Response(200, json={"rows": [_state(1, descr="y" * 500)]}))
     assert len(server.opn_pf_states()["entries"][0]["descr"]) == 200

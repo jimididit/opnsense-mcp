@@ -9,3 +9,5 @@ LINE_V6_BLOCK = " 5,,,0123456789abcdef0123456789abcdef,em0,match,block,in,6,0x00
 LINE_ICMP_BLOCK = " 3,,,0123456789abcdef0123456789abcdef,em0,match,block,in,4,0x0,,64,1,0,none,1,icmp,84,198.51.100.7,192.168.91.128,request,1,1"
 # Real lab line (2026-12-13): no rule matched, so rulenr is empty.
 LINE_IPOPTION_BLOCK = " ,,,0,em0,ip-option,block,out,6,0x00,0x00000,1,ip,0,36,::,ff02::16,INVALIDOPT"
+# Real lab line (2026-12-13): a rule created in the GUI has a UUID rule id.
+LINE_USER_RULE_ALLOWED = " 77,,,d191b456-8052-4b5f-83f0-41a3726341f0,em0,match,pass,in,4,0x0,,128,62253,0,DF,6,tcp,52,192.168.91.1,192.168.91.128,54363,8080,0,S,644026227,,65535,,mss;nop;wscale;nop;nop;sackOK"

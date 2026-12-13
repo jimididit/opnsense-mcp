@@ -4,6 +4,7 @@ from loglines import (
     LINE_IPOPTION_BLOCK,
     LINE_TCP_ALLOWED,
     LINE_UDP_ALLOWED,
+    LINE_USER_RULE_ALLOWED,
     LINE_V4_BLOCK,
     LINE_V6_BLOCK,
 )
@@ -84,3 +85,9 @@ def test_parse_ipv6_ip_option_block_without_rule_number():
     out = agg.result(5)
     assert out["rows"]["unparsed"] == 0
     assert out["top_rules"] == [{"rulenr": None, "rid": "0", "action": "block", "count": 1}]
+
+
+def test_parse_user_created_rule_with_uuid_rid():
+    p = logparse.parse_filterlog(LINE_USER_RULE_ALLOWED)
+    assert (p.rulenr, p.rid, p.action, p.dport) == (77, "d191b456-8052-4b5f-83f0-41a3726341f0", "pass", 8080)
+    assert logparse.parse_filterlog(LINE_USER_RULE_ALLOWED.replace("d191b456-8052-4b5f-83f0-41a3726341f0", "d191b456-IGNORE")) is None

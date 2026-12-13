@@ -19,7 +19,8 @@ from typing import Any
 
 _IFACE_RE = re.compile(r"[A-Za-z0-9_.-]{1,16}")
 _ACTION_RE = re.compile(r"[a-z]{1,10}")
-_RID_RE = re.compile(r"[0-9a-f]{32}|[0-9]{1,12}")
+# Built-in rules carry an md5 hex id; rules you create carry a UUID; a few lines carry a small integer.
+_RID_RE = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9]{1,12}")
 _PROTO_RE = re.compile(r"[a-z0-9_-]{1,12}")
 _TS_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 _BLOCK_ACTIONS = frozenset({"block", "reject"})

@@ -95,6 +95,7 @@ def main() -> int:
     parser.add_argument("args", nargs="?", default="{}", help="tool arguments as a JSON object")
     parser.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE",
                         help="tool input, or JSON body with --endpoint; repeatable; JSON values are parsed")
+    parser.add_argument("--suffix", help="path suffix for --endpoint (for example a host id)")
     parser.add_argument("--env", type=Path, default=REPO_ROOT / ".env", help="path to the .env file")
     ns = parser.parse_args()
     if bool(ns.tool) == bool(ns.endpoint):
@@ -115,7 +116,7 @@ def main() -> int:
     server._api = OPNsenseAPI(config)
     try:
         if ns.endpoint:
-            out = _shape(server._api.call(ns.endpoint, json=call_args or None))
+            out = _shape(server._api.call(ns.endpoint, suffix=ns.suffix, json=call_args or None))
         else:
             out = asyncio.run(_run(ns.tool, call_args))
     except Exception as exc:

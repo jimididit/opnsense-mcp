@@ -40,6 +40,20 @@ def test_blocklist_always():
             ac.check_path(p)
 
 
+@pytest.mark.parametrize("path", [
+    "core/backup/revertBackup/config-1.xml", "core/backup/deleteBackup/config-1.xml",
+    "core/backup/RevertBackup/x", "core/backup/delete_backup/x", "core/backup/restore/x",
+])
+def test_backup_revert_and_delete_blocked_in_both_spellings(path):
+    with pytest.raises(ac.BlockedEndpoint):
+        ac.check_path(path)
+
+
+def test_backup_read_endpoints_pass_the_blocklist():
+    assert ac.check_path("core/backup/backups/this") == "core/backup/backups/this"
+    assert ac.check_path("core/backup/providers") == "core/backup/providers"
+
+
 def test_unknown_name_and_bad_suffix():
     a = api(lambda r: httpx.Response(200, json={}))
     with pytest.raises(ac.BlockedEndpoint):

@@ -25,7 +25,8 @@ _SUFFIX_RE = re.compile(r"[A-Za-z0-9_.,-]+")
 
 BLOCKED_PATTERNS = [
     re.compile(r"^core/firmware/(update|upgrade|reboot|poweroff|audit|install|remove|reinstall)"),
-    re.compile(r"^core/backup/(revert_backup|delete_backup|restore)"),
+    # The controller actions are revertBackup/deleteBackup: match both spellings, any case.
+    re.compile(r"^core/backup/(revert_?backup|delete_?backup|restore)", re.IGNORECASE),
     re.compile(r"^core/system/(halt|reboot|poweroff)"),
     re.compile(r"^core/service/(start|stop|restart)"),
     re.compile(r"^(auth|core/user)/"),
@@ -65,6 +66,8 @@ ENDPOINTS: dict[str, Endpoint] = {
     "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
     "interfaces_info": Endpoint("interfaces/overview/interfaces_info"),
     "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
+    "backup_providers": Endpoint("core/backup/providers"),  # unverified
+    "backup_list": Endpoint("core/backup/backups"),  # unverified; suffix is the host id, "this"
 }
 
 

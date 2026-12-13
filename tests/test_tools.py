@@ -533,3 +533,11 @@ def test_log_summary_403_and_bad_shape(use_api):
     use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
     with pytest.raises(ac.ApiError):
         server.opn_log_summary()
+
+
+def test_log_summary_reports_requested_window_start(use_api, monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: 1_797_000_000.0)  # 2026-12-11T14:40:00Z
+    use_api(_fake_log(lambda: [_row(1, ts="2026-12-11T13:30:00")], []))
+    out = server.opn_log_summary(since_hours=2)
+    assert out["window"]["requested_from_utc"] == "2026-12-11T12:40:00"
+    assert out["window"]["status"] == "complete" and out["oldest"] == "2026-12-11T13:30:00"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -306,11 +307,13 @@ def opn_log_summary(
     20000), newest first, and returns counts by action, interface and direction, counts per hour (per day
     above 48 hours), top rules, top sources, services and flows (blocked traffic only, or all traffic when
     `include_pass` is true), and `scan_signal`: blocked sources ranked by distinct destination ports and
-    hosts (a count, not a verdict). `top_n` is 1-25. Check `window.status`: 'complete' means the whole
-    window was read; 'truncated' means the row budget or page limit stopped the read, so the figures cover
-    only the newest part (see `oldest`). Timestamps are firewall local time. Lines that do not parse are
-    counted in `rows.unparsed`. Only validated addresses, ports, protocols, rule ids and interface names are
-    returned; no log text is passed through.
+    hosts (a count, not a verdict). `top_n` is 1-25. `window.status` 'truncated' means the row budget or
+    page limit stopped the read, so the figures cover only the newest part (see `oldest`). 'complete' means
+    the read reached the cutoff or the end of the log: the whole window is covered only if `oldest` is at or
+    before `window.requested_from_utc` (when the firewall clock is UTC); otherwise the log does not reach back
+    that far. Timestamps are firewall local time. Lines that do not parse are counted in `rows.unparsed`.
+    Only validated addresses, ports, protocols, rule ids and interface names are returned; no log text is
+    passed through.
     """
     _check_int("since_hours", since_hours, 1, _MAX_SINCE_HOURS)
     _check_int("max_rows", max_rows, 1, _SUMMARY_MAX_ROWS)
@@ -352,6 +355,7 @@ def opn_log_summary(
         "pages": pages,
         "duplicates_dropped": dupes,
         "time_zone": "firewall local time",
+        "requested_from_utc": datetime.fromtimestamp(valid_from, UTC).strftime("%Y-%m-%dT%H:%M:%S"),
     }
     return {"window": window, **agg.result(top_n)}
 

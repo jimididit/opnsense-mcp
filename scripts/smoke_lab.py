@@ -62,7 +62,8 @@ def _rule_shapes(root: Any) -> dict[str, Any]:
     names and the values of fields that are not secrets (action, interface, log, protocol, source, destination,
     description). Lab diagnostic only."""
     plain = {"type", "action", "interface", "log", "enabled", "disabled", "protocol", "ipprotocol", "direction",
-             "quick", "descr", "description", "sequence", "statetype", "floating", "gateway"}
+             "quick", "descr", "description", "sequence", "statetype", "floating", "gateway", "nordr", "pass",
+             "natreflection", "associated-rule-id", "poolopts"}
     out: dict[str, Any] = {}
     for path in _RULE_PATHS:
         rules = root.findall(path)
@@ -78,7 +79,24 @@ def _rule_shapes(root: Any) -> dict[str, Any]:
                     item[child.tag] = {c.tag: (c.text or "")[:60] for c in child} or (child.text or "")[:60]
             shown.append(item)
         out[path] = {"count": len(rules), "first_rules": shown}
+    out["nat_other"] = _nat_other(root)
     return out
+
+
+def _nat_other(root: Any) -> dict[str, Any]:
+    """Outbound NAT mode and the layout of outbound and 1:1 NAT entries (tag names; plain fields only)."""
+    result: dict[str, Any] = {}
+    nat = root.find("nat")
+    result["nat_children"] = sorted({c.tag for c in nat}) if nat is not None else []
+    mode = root.find("nat/outbound/mode")
+    result["outbound_mode"] = (mode.text or "")[:20] if mode is not None else None
+    for name, path in (("outbound_rules", "nat/outbound/rule"), ("onetoone", "nat/onetoone")):
+        entries = root.findall(path)
+        result[name] = {
+            "count": len(entries),
+            "first_tags": [[c.tag for c in e] for e in entries[:3]],
+        }
+    return result
 
 
 def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:

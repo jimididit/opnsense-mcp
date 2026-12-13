@@ -26,7 +26,7 @@ from fastmcp import Client
 
 from opnsense_mcp import server
 from opnsense_mcp.api_client import OPNsenseAPI
-from opnsense_mcp.config import load_config
+from opnsense_mcp.config import ConfigError, load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LAB_HOST = "192.168.71.2"
@@ -66,7 +66,12 @@ def main() -> int:
     if bool(ns.tool) == bool(ns.endpoint):
         parser.error("give either a tool name or --endpoint NAME")
 
-    config = load_config(dotenv_path=ns.env)
+    try:
+        config = load_config(dotenv_path=ns.env)
+    except ConfigError as exc:
+        found = "found" if ns.env.is_file() else "NOT FOUND (pass --env PATH)"
+        print(f"ERROR ConfigError: {exc}\n.env file: {ns.env} ({found})", file=sys.stderr)
+        return 2
     if urlsplit(config.url).hostname != LAB_HOST:
         print(f"refusing: OPNSENSE_URL host is not the lab VM ({LAB_HOST})", file=sys.stderr)
         return 2

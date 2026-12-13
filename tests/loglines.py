@@ -7,3 +7,5 @@ LINE_V4_BLOCK = " 3,,,0123456789abcdef0123456789abcdef,em0,match,block,in,4,0x0,
 # Built from the read_log.py field order, not lab-confirmed:
 LINE_V6_BLOCK = " 5,,,0123456789abcdef0123456789abcdef,em0,match,block,in,6,0x00,0x00000,64,tcp,6,40,2001:db8::1,2001:db8::2,5000,22,0,S,1,,1,,"
 LINE_ICMP_BLOCK = " 3,,,0123456789abcdef0123456789abcdef,em0,match,block,in,4,0x0,,64,1,0,none,1,icmp,84,198.51.100.7,192.168.91.128,request,1,1"
+# Real lab line (2026-12-13): no rule matched, so rulenr is empty.
+LINE_IPOPTION_BLOCK = " ,,,0,em0,ip-option,block,out,6,0x00,0x00000,1,ip,0,36,::,ff02::16,INVALIDOPT"

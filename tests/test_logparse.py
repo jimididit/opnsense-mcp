@@ -1,5 +1,12 @@
 import pytest
-from loglines import LINE_ICMP_BLOCK, LINE_TCP_ALLOWED, LINE_UDP_ALLOWED, LINE_V4_BLOCK, LINE_V6_BLOCK
+from loglines import (
+    LINE_ICMP_BLOCK,
+    LINE_IPOPTION_BLOCK,
+    LINE_TCP_ALLOWED,
+    LINE_UDP_ALLOWED,
+    LINE_V4_BLOCK,
+    LINE_V6_BLOCK,
+)
 
 from opnsense_mcp import logparse
 
@@ -67,3 +74,13 @@ def test_aggregator_by_day_buckets():
     agg.add("2026-12-13T05:00:00", LINE_V4_BLOCK)
     agg.add("2026-12-12T23:00:00", LINE_V4_BLOCK)
     assert list(agg.result(5)["by_period"]) == ["2026-12-12", "2026-12-13"]
+
+
+def test_parse_ipv6_ip_option_block_without_rule_number():
+    p = logparse.parse_filterlog(LINE_IPOPTION_BLOCK)
+    assert (p.rulenr, p.rid, p.action, p.direction, p.src, p.dst) == (None, "0", "block", "out", "::", "ff02::16")
+    agg = logparse.Aggregator()
+    agg.add("2026-12-13T00:42:20", LINE_IPOPTION_BLOCK)
+    out = agg.result(5)
+    assert out["rows"]["unparsed"] == 0
+    assert out["top_rules"] == [{"rulenr": None, "rid": "0", "action": "block", "count": 1}]

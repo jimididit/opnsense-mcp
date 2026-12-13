@@ -28,7 +28,7 @@ _PORT_PROTOCOLS = frozenset({"6", "17"})  # TCP, UDP
 
 @dataclass(frozen=True)
 class Packet:
-    rulenr: int
+    rulenr: int | None  # empty when no rule matched (for example ip-option blocks)
     rid: str
     interface: str
     action: str
@@ -60,7 +60,9 @@ def parse_filterlog(line: str) -> Packet | None:
     if len(parts) < 9:
         return None
     rulenr, _sub, _anchor, rid, interface, _reason, action, direction, version = parts[:9]
-    if not (rulenr.isascii() and rulenr.isdigit()) or not _IFACE_RE.fullmatch(interface):
+    if rulenr and not (rulenr.isascii() and rulenr.isdigit()):
+        return None
+    if not _IFACE_RE.fullmatch(interface):
         return None
     if not _ACTION_RE.fullmatch(action) or direction not in {"in", "out"}:
         return None
@@ -87,7 +89,10 @@ def parse_filterlog(line: str) -> Packet | None:
         sport, dport = _port(rest[0]), _port(rest[1])
         if sport is None or dport is None:
             return None
-    return Packet(int(rulenr), rid, interface, action, direction, int(version), proto, src_ip, dst_ip, sport, dport)
+    return Packet(
+        int(rulenr) if rulenr else None, rid, interface, action, direction, int(version), proto, src_ip, dst_ip,
+        sport, dport,
+    )
 
 
 def _top(counter: Counter[Any], n: int) -> list[tuple[Any, int]]:
@@ -109,7 +114,7 @@ class Aggregator:
     actions: Counter[str] = field(default_factory=Counter)
     interfaces: Counter[tuple[str, str]] = field(default_factory=Counter)
     buckets: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
-    rules: Counter[tuple[int, str, str]] = field(default_factory=Counter)
+    rules: Counter[tuple[int | None, str, str]] = field(default_factory=Counter)
     sources: Counter[str] = field(default_factory=Counter)
     services: Counter[tuple[str, int | None]] = field(default_factory=Counter)
     flows: Counter[tuple[str, str, int | None, str]] = field(default_factory=Counter)

@@ -159,3 +159,37 @@ def test_ndp_bad_shape(use_api):
     use_api(lambda r: httpx.Response(200, json={"rows": []}))
     with pytest.raises(ac.ApiError):
         server.opn_ndp()
+
+
+def test_interface_stats_ok(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json={"statistics": {
+            "[LAN] (em1) / 192.168.71.2": {
+                "name": "em1", "address": "192.168.71.2", "network": "192.168.71.0/24", "flags": "0x8843",
+                "mtu": "1500", "received-packets": 10, "received-errors": 0, "received-bytes": 1000,
+                "sent-packets": 8, "send-errors": 0, "sent-bytes": 900, "dropped-packets": 0, "collisions": 0},
+            "bad": "junk",
+        }})
+
+    use_api(handler)
+    out = server.opn_interface_stats()
+    assert seen == [("GET", "/api/diagnostics/interface/get_interface_statistics")]
+    assert out["total"] == 1
+    e = out["entries"][0]
+    assert e["label"] == "[LAN] (em1) / 192.168.71.2" and e["name"] == "em1"
+    assert e["received-packets"] == "10" and e["sent-bytes"] == "900" and e["collisions"] == "0"
+
+
+def test_interface_stats_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_interface_stats()
+
+
+def test_interface_stats_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"statistics": []}))
+    with pytest.raises(ac.ApiError):
+        server.opn_interface_stats()

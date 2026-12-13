@@ -59,6 +59,7 @@ ENDPOINTS: dict[str, Endpoint] = {
     "gateway_status": Endpoint("routes/gateway/status"),
     "arp_table": Endpoint("diagnostics/interface/get_arp"),
     "ndp_table": Endpoint("diagnostics/interface/get_ndp"),
+    "interface_statistics": Endpoint("diagnostics/interface/get_interface_statistics"),
 }
 
 

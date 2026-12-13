@@ -95,3 +95,37 @@ def test_gateways_bad_shape(use_api):
     use_api(lambda r: httpx.Response(200, json={"items": "nope"}))
     with pytest.raises(ac.ApiError):
         server.opn_gateways()
+
+
+def test_arp_ok(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json=[
+            {"ip": "192.168.71.1", "mac": "00:11:22:33:44:55", "intf": "em1", "intf_description": "LAN",
+             "hostname": "pc", "manufacturer": "VMware", "type": "ethernet", "expires": 1200,
+             "expired": False, "permanent": False},
+            "junk",
+        ])
+
+    use_api(handler)
+    out = server.opn_arp()
+    assert seen == [("GET", "/api/diagnostics/interface/get_arp")]
+    assert out["total"] == 1
+    assert out["entries"][0] == {"ip": "192.168.71.1", "mac": "00:11:22:33:44:55", "intf": "em1",
+                                 "intf_description": "LAN", "hostname": "pc", "manufacturer": "VMware",
+                                 "type": "ethernet", "expires": "1200", "expired": "False",
+                                 "permanent": "False"}
+
+
+def test_arp_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_arp()
+
+
+def test_arp_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": []}))
+    with pytest.raises(ac.ApiError):
+        server.opn_arp()

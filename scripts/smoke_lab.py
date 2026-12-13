@@ -45,6 +45,9 @@ def _shape(data: Any) -> dict[str, Any]:
     for key, value in data.items():
         if isinstance(value, dict):
             out[f"{key}.keys"] = sorted(value)
+            first = next(iter(value.values()), None)
+            if isinstance(first, dict):
+                out[f"{key}[first value].keys"] = sorted(first)
         elif isinstance(value, list):
             out[f"{key}.len"] = len(value)
             if value and isinstance(value[0], dict):

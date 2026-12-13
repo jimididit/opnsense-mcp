@@ -113,6 +113,29 @@ def _interface_shapes(root: Any) -> dict[str, Any]:
     return out
 
 
+def _management_shapes(root: Any) -> dict[str, Any]:
+    """Web GUI and SSH settings layout for the management check: tag names plus the values of plain settings.
+    Never prints certificates, keys, ciphers or anything else. Lab diagnostic only."""
+    plain = {
+        "webgui": {"protocol", "port", "interfaces", "disablehttpredirect", "session_timeout", "nohttpreferercheck",
+                   "althostnames", "noantilockout", "compression", "accesslog", "serverlog"},
+        "ssh": {"enabled", "port", "permitrootlogin", "passwordauth", "interfaces", "sshdkeyonly", "group",
+                "noauto", "kex", "ciphers"},
+    }
+    out: dict[str, Any] = {}
+    for name, fields in plain.items():
+        el = root.find(f"system/{name}")
+        if el is None:
+            out[name] = None
+            continue
+        item: dict[str, Any] = {"tags": [c.tag for c in el]}
+        for child in el:
+            if child.tag in fields and child.tag not in {"kex", "ciphers"}:
+                item[child.tag] = (child.text or "")[:60]
+        out[name] = item
+    return out
+
+
 _ALIAS_PATHS = ("OPNsense/Firewall/Alias/aliases/alias", "aliases/alias")
 
 
@@ -154,6 +177,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "rules": _rule_shapes(root),
         "interfaces": _interface_shapes(root),
         "aliases": _alias_shapes(root),
+        "management": _management_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

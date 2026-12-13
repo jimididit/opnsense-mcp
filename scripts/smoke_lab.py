@@ -1,11 +1,15 @@
-"""Lab smoke test: call one MCP tool through the real server, print only its result.
+"""Lab smoke test: call one MCP tool, or probe one registered endpoint. Lab VM only.
 
-Usage (from the repo root, lab only):
-    uv run python scripts/smoke_lab.py opn_system_status
+Usage (from the repo root):
+    uv run python scripts/smoke_lab.py opn_system_status --env E:/path/to/.env
     uv run python scripts/smoke_lab.py <tool_name> '{"arg": "value"}' --env E:/path/to/.env
+    uv run python scripts/smoke_lab.py --endpoint firmware_status --env E:/path/to/.env
 
-Loads config through load_config (process env wins over the .env file). Prints the tool
-result as JSON, or the error class and message. Never prints the API key or secret.
+Tool mode calls the tool through an in-memory FastMCP client and prints its result.
+Endpoint mode calls OPNsenseAPI.call (registry, write gate and blocklist still apply) and
+prints only the response shape (key names, list lengths) plus any product_version values.
+Config comes from load_config (process env wins over the .env file). Never prints the API
+key or secret.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastmcp import Client
 
@@ -24,6 +29,25 @@ from opnsense_mcp.api_client import OPNsenseAPI
 from opnsense_mcp.config import load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+LAB_HOST = "192.168.71.2"
+
+
+def _shape(data: Any) -> dict[str, Any]:
+    """Key names and list lengths only, one level down; no values except product_version."""
+    if not isinstance(data, dict):
+        return {"type": type(data).__name__}
+    out: dict[str, Any] = {"top_level_keys": sorted(data)}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            out[f"{key}.keys"] = sorted(value)
+        elif isinstance(value, list):
+            out[f"{key}.len"] = len(value)
+            if value and isinstance(value[0], dict):
+                out[f"{key}[0].keys"] = sorted(value[0])
+    product = data.get("product")
+    out["product.product_version"] = product.get("product_version") if isinstance(product, dict) else None
+    out["product_version (top level)"] = data.get("product_version")
+    return out
 
 
 async def _run(tool: str, args: dict[str, Any]) -> Any:
@@ -34,20 +58,26 @@ async def _run(tool: str, args: dict[str, Any]) -> Any:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tool")
+    parser.add_argument("tool", nargs="?")
+    parser.add_argument("--endpoint", help="registered endpoint name to probe instead of a tool")
     parser.add_argument("args", nargs="?", default="{}", help="tool arguments as a JSON object")
     parser.add_argument("--env", type=Path, default=REPO_ROOT / ".env", help="path to the .env file")
     ns = parser.parse_args()
+    if bool(ns.tool) == bool(ns.endpoint):
+        parser.error("give either a tool name or --endpoint NAME")
 
     config = load_config(dotenv_path=ns.env)
-    if "192.168.71." not in config.url:
-        print("refusing: OPNSENSE_URL is not the lab VM (192.168.71.x)", file=sys.stderr)
+    if urlsplit(config.url).hostname != LAB_HOST:
+        print(f"refusing: OPNSENSE_URL host is not the lab VM ({LAB_HOST})", file=sys.stderr)
         return 2
     print(f"target: {config.url}  verify_tls: {config.verify is not False}  writes: {config.allow_writes}")
 
     server._api = OPNsenseAPI(config)
     try:
-        out = asyncio.run(_run(ns.tool, json.loads(ns.args)))
+        if ns.endpoint:
+            out = _shape(server._api.call(ns.endpoint))
+        else:
+            out = asyncio.run(_run(ns.tool, json.loads(ns.args)))
     except Exception as exc:
         print(f"ERROR {type(exc).__name__}: {exc}")
         return 1

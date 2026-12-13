@@ -24,7 +24,14 @@ _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
 _NAT_RULES = "nat/rule"
 _WAN_IDENTIFIERS = ("wan",)
-_NOT_ANALYSED = ("outbound NAT rules", "1:1 NAT rules", "automatic rules", "all non-rule settings")
+_ALIAS_PATH = "OPNsense/Firewall/Alias/aliases/alias"
+_LEGACY_ALIAS_PATH = "aliases/alias"
+_PRIVATE_RANGES = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_NOT_ANALYSED = (
+    "outbound NAT rules", "1:1 NAT rules", "automatic rules", "floating rules", "IPv6 isolation",
+    "rule order between new-style and legacy rules", "pass rules with specific destinations",
+    "all non-rule settings",
+)
 _LEGACY_WARNING = (
     "Legacy-style filter rules were read with a parser built from OPNsense's own source and not yet confirmed "
     "on real data: check that `legacy_rules` matches the number of rules you expect."
@@ -153,15 +160,29 @@ class WanInterface:
 
 
 @dataclass(frozen=True)
+class Alias:
+    """A network or host alias, read for its name, type and address list only. Other alias types (URL tables,
+    GeoIP, ports, ...) are recorded by name and type but their content is never read."""
+
+    name: str
+    type: str
+    content: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Finding:
     check: str
     severity: str
     text: str
     subject: Rule | PortForward | WanInterface
+    detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
         key = {PortForward: "port_forward", WanInterface: "interface"}.get(type(self.subject), "rule")
-        return {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
+        out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
+        if self.detail:
+            out["detail"] = self.detail
+        return out
 
 
 def parse_config(xml_text: str) -> Element:
@@ -340,6 +361,142 @@ def check_wan_interface_blocking(interfaces: list[WanInterface]) -> list[Finding
     return findings
 
 
+def aliases(root: Element) -> dict[str, Alias]:
+    """Enabled network and host aliases by name. Content of any other alias type is not read (URL table
+    aliases can carry credentials). The new-style layout is confirmed on the lab; the older one (address list
+    separated by spaces) is from OPNsense's source."""
+    found: dict[str, Alias] = {}
+    for path in (_ALIAS_PATH, _LEGACY_ALIAS_PATH):
+        for el in root.findall(path):
+            name = _text(el, "name", 40)
+            kind = _text(el, "type", 20).lower()
+            if not name or (el.find("enabled") is not None and (el.findtext("enabled") or "").strip() == "0"):
+                continue
+            lines: list[str] = []
+            if kind in ("network", "host"):
+                raw = el.findtext("content") if path == _ALIAS_PATH else el.findtext("address")
+                lines = [clean_text(x, 64) for x in (raw or "").split()][:500]
+            found.setdefault(name, Alias(name, kind, tuple(lines)))
+    return found
+
+
+def _alias_networks(name: str, known: dict[str, Alias], depth: int = 0) -> tuple[list[Any], set[str]]:
+    """IPv4 networks an alias covers, and the alias names that could not be fully resolved."""
+    alias = known.get(name)
+    if alias is None or alias.type not in ("network", "host"):
+        return [], {name}
+    networks: list[Any] = []
+    unresolved: set[str] = set()
+    for entry in alias.content:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            if depth < 1 and entry in known:
+                nested, missing = _alias_networks(entry, known, depth + 1)
+                networks += nested
+                unresolved |= missing
+            else:
+                unresolved.add(name)
+    return [n for n in networks if n.version == 4], unresolved
+
+
+def _destination_networks(value: str, known: dict[str, Alias]) -> tuple[list[Any], set[str]]:
+    try:
+        network = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return _alias_networks(value, known) if _address_kind(value, False) == "alias" else ([], set())
+    return ([network] if network.version == 4 else []), set()
+
+
+def _covers_all_private(networks: list[Any]) -> bool:
+    return all(any(private.subnet_of(n) for n in networks) for private in _PRIVATE_RANGES)
+
+
+def _applies_to_interface_only(rule: Rule, interface: str) -> bool:
+    return not rule.interface_not and interface in rule.interfaces
+
+
+def _order_key(rule: Rule) -> int:
+    return int(rule.sequence) if rule.sequence.isdigit() else 0
+
+
+def _from_whole_interface(rule: Rule, interface: str) -> bool:
+    return not rule.source_not and rule.source in ("any", interface) and not rule.source_port
+
+
+def _is_any_to_any(rule: Rule, interface: str) -> bool:
+    return (
+        rule.action == "pass" and rule.enabled and rule.direction in ("in", "any", "")
+        and _from_whole_interface(rule, interface)
+        and rule.destination == "any" and not rule.destination_not and not rule.destination_port
+        and rule.protocol.upper() == "ANY"
+    )
+
+
+def _is_private_block(rule: Rule, interface: str) -> bool:
+    return (
+        rule.action in ("block", "reject") and rule.enabled and rule.direction in ("in", "any", "")
+        and _from_whole_interface(rule, interface) and not rule.destination_not and not rule.destination_port
+        and rule.protocol.upper() == "ANY" and rule.ipprotocol in ("inet", "inet46", "")
+    )
+
+
+def check_wide_open_pass(rules: list[Rule], known: dict[str, Alias]) -> list[Finding]:
+    """For each non-WAN interface, find enabled pass rules from the interface to any destination on any
+    protocol and port. IPv4: look at the enabled block rules earlier on the same interface and see whether
+    together they cover 10/8, 172.16/12 and 192.168/16. Rules are ordered within one kind (new-style by
+    sequence, legacy by list position); floating rules are not analysed."""
+    findings = []
+    interfaces = sorted({i for r in rules if not r.interface_not for i in r.interfaces if i != "wan"})
+    for origin in ("mvc", "legacy"):
+        for interface in interfaces:
+            ordered = sorted((r for r in rules if r.origin == origin and _applies_to_interface_only(r, interface)),
+                             key=_order_key)
+            blocks: list[Rule] = []
+            for rule in ordered:
+                if _is_private_block(rule, interface):
+                    blocks.append(rule)
+                    continue
+                if not _is_any_to_any(rule, interface):
+                    continue
+                if rule.ipprotocol == "inet6":
+                    findings.append(Finding(
+                        "wide_open_pass", "low",
+                        "IPv6 pass rule to any destination: isolation between networks is not analysed for IPv6.",
+                        rule))
+                    continue
+                findings.append(_isolation_finding(rule, interface, blocks, known))
+    return findings
+
+
+def _isolation_finding(rule: Rule, interface: str, blocks: list[Rule], known: dict[str, Alias]) -> Finding:
+    networks: list[Any] = []
+    unresolved: set[str] = set()
+    for block in blocks:
+        found, missing = _destination_networks(block.destination, known)
+        networks += found
+        unresolved |= missing
+    detail = {
+        "blocking_rules": [{"sequence": b.sequence, "destination": b.destination, "description": b.description}
+                           for b in blocks],
+        "private_ranges_covered": [str(p) for p in _PRIVATE_RANGES if any(p.subnet_of(n) for n in networks)],
+        "unresolved_aliases": sorted(unresolved),
+    }
+    if _covers_all_private(networks):
+        severity, text = "info", ("Pass rule to any destination: earlier block rules on this interface cover all "
+                                  "private ranges, so IPv4 isolation holds.")
+    elif interface == "lan":
+        severity, text = "low", ("Pass rule from the LAN to any destination, without block rules for all private "
+                                 "ranges before it: expected for an admin network.")
+    elif not blocks:
+        severity, text = "medium", ("Pass rule to any destination with no block rule before it on this interface: "
+                                    "this network can reach every other internal network and the firewall.")
+    else:
+        severity, text = "low", ("Pass rule to any destination: earlier block rules do not cover all private "
+                                 "ranges, or use an alias that is not resolved here.")
+    return Finding("wide_open_pass", severity, text, rule, detail)
+
+
 def _address_kind(value: str, negated: bool) -> str:
     """any (including everything-except-X), host, network or alias (a name that is not resolved here)."""
     if negated or value in ("", "any"):
@@ -442,11 +599,12 @@ RULE_CHECKS = (
     ("wan_pass_rule", check_wan_pass_rule),
 )
 NAT_CHECKS = (("port_forward", check_port_forward),)
+ISOLATION_CHECKS = (("wide_open_pass", check_wide_open_pass),)
 INTERFACE_CHECKS = (
     ("wan_block_bogons", check_wan_interface_blocking),
     ("wan_block_private", check_wan_interface_blocking),
 )
-CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS
+CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS + ISOLATION_CHECKS
 
 
 def _revision(root: Element) -> dict[str, str]:
@@ -471,10 +629,12 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     rules = new_rules + old_rules
     forwards = port_forwards(root)
     wans = wan_interfaces(root)
+    known_aliases = aliases(root)
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
         + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)]
-        + check_wan_interface_blocking(wans),
+        + check_wan_interface_blocking(wans)
+        + check_wide_open_pass(rules, known_aliases),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -488,6 +648,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "legacy_rules": len(old_rules),
             "wan_interfaces_assumed": list(_WAN_IDENTIFIERS),
             "wan_interface_found": bool(wans),
+            "aliases_read": len(known_aliases),
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
                              "rules": len(root.findall("nat/outbound/rule"))},

@@ -4,9 +4,9 @@ from opnsense_mcp import configscan
 
 
 def rule(uuid, *, interface="wan", action="pass", log="0", enabled="1", seq="1", descr="d", source="any",
-         dest="wanip", port="8081", proto="TCP", direction="in", inot="0", snot="0", dnot="0"):
+         dest="wanip", port="8081", proto="TCP", direction="in", inot="0", snot="0", dnot="0", ipp="inet"):
     return (f'<rule uuid="{uuid}"><enabled>{enabled}</enabled><sequence>{seq}</sequence><action>{action}</action>'
-            f"<interfacenot>{inot}</interfacenot><interface>{interface}</interface><direction>{direction}</direction><ipprotocol>inet</ipprotocol>"
+            f"<interfacenot>{inot}</interfacenot><interface>{interface}</interface><direction>{direction}</direction><ipprotocol>{ipp}</ipprotocol>"
             f"<protocol>{proto}</protocol><source_net>{source}</source_net><source_not>{snot}</source_not><source_port></source_port>"
             f"<destination_net>{dest}</destination_net><destination_not>{dnot}</destination_not><destination_port>{port}</destination_port>"
             f"<log>{log}</log><description>{descr}</description></rule>")
@@ -38,7 +38,7 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     cov = out["coverage"]
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
-                                 "wan_block_private"]
+                                 "wan_block_private", "wide_open_pass"]
     assert cov["wan_interface_found"] is False
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
     assert (cov["port_forwards"], cov["one_to_one_nat_rules"]) == (0, 0)
@@ -255,3 +255,78 @@ def test_wan_blocking_skips_disabled_or_missing_wan_and_says_so():
     assert wan_block_findings(no_enable) == {} and no_enable["coverage"]["wan_interface_found"] is False
     none_at_all = configscan.review(config("", extra="<interfaces><lan><enable>1</enable></lan></interfaces>"))
     assert wan_block_findings(none_at_all) == {} and none_at_all["coverage"]["wan_interface_found"] is False
+
+
+def alias_xml(name, kind, content, enabled="1"):
+    return (f'<alias uuid="a-{name}"><enabled>{enabled}</enabled><name>{name}</name><type>{kind}</type>'
+            f"<content>{content}</content><password>TOPSECRET-ALIAS-PW</password><username>u</username></alias>")
+
+
+ALIASES = ("<OPNsense><Firewall><Alias><aliases>"
+           + alias_xml("RFC1918", "network", "10.0.0.0/8&#10;172.16.0.0/12&#10;192.168.0.0/16")
+           + alias_xml("ONLY10", "network", "10.0.0.0/8")
+           + alias_xml("FEED", "urltable", "https://user:TOPSECRET-URL-TOKEN@example.invalid/list.txt")
+           + alias_xml("OFF", "network", "10.0.0.0/8&#10;172.16.0.0/12&#10;192.168.0.0/16", enabled="0")
+           + alias_xml("NEST", "network", "10.0.0.0/8&#10;172.16.0.0/12&#10;PART")
+           + alias_xml("PART", "network", "192.168.0.0/16")
+           + "</aliases></Alias></Firewall></OPNsense>")
+
+
+def open_rule(uuid, interface, seq, **kw):
+    return rule(uuid, interface=interface, seq=str(seq), source="any", dest="any", port="", proto="any", **kw)
+
+
+def block_rule(uuid, interface, seq, dest, **kw):
+    return rule(uuid, interface=interface, action="block", seq=str(seq), source="any", dest=dest, port="",
+                proto="any", **kw)
+
+
+def isolation(out):
+    return {f["rule"]["uuid"]: f["severity"] for f in out["findings"] if f["check"] == "wide_open_pass"}
+
+
+def test_wide_open_pass_follows_rule_order_and_alias_coverage():
+    xml = config(
+        open_rule("lan_open", "lan", 1)                                      # admin network, no block: low
+        + open_rule("vlan_open", "opt1", 1)                                  # nothing before it: medium
+        + block_rule("b2", "opt2", 1, "RFC1918") + open_rule("covered", "opt2", 2)  # alias covers all: info
+        + block_rule("b3", "opt3", 1, "ONLY10") + open_rule("partial", "opt3", 2)   # only 10/8: low
+        + block_rule("b4", "opt4", 1, "FEED") + open_rule("unresolved", "opt4", 2)  # url table: low
+        + open_rule("late", "opt5", 1) + block_rule("b5", "opt5", 2, "RFC1918")     # block AFTER pass: medium
+        + block_rule("b6", "opt6", 1, "RFC1918", enabled="0") + open_rule("off_block", "opt6", 2)  # medium
+        + block_rule("b7", "opt7", 1, "OFF") + open_rule("off_alias", "opt7", 2)    # disabled alias: unresolved, low
+        + block_rule("b8", "opt8", 1, "NEST") + open_rule("nested", "opt8", 2)      # one nesting level: info
+        + block_rule("b9", "opt9", 1, "10.0.0.0/8") + block_rule("b10", "opt9", 2, "172.16.0.0/12")
+        + block_rule("b11", "opt9", 3, "192.168.0.0/16") + open_rule("literal", "opt9", 4)  # literals add up: info
+        + rule("host_src", interface="opt10", seq="1", source="10.1.1.5", dest="any", port="", proto="any")
+        + rule("specific_dest", interface="opt10", seq="2", source="any", dest="opt8", port="", proto="any")
+        + rule("v6", interface="opt11", seq="1", source="any", dest="any", port="", proto="any", ipp="inet6")
+        + rule("wan_open", interface="wan", seq="1", source="any", dest="any", port="", proto="any"),
+        extra=ALIASES,
+    )
+    out = configscan.review(xml)
+    assert isolation(out) == {
+        "lan_open": "low", "vlan_open": "medium", "covered": "info", "partial": "low", "unresolved": "low",
+        "late": "medium", "off_block": "medium", "off_alias": "low", "nested": "info", "literal": "info",
+        "v6": "low",
+    }
+    by_uuid = {f["rule"]["uuid"]: f for f in out["findings"] if f["check"] == "wide_open_pass"}
+    assert by_uuid["unresolved"]["detail"]["unresolved_aliases"] == ["FEED"]
+    assert by_uuid["partial"]["detail"]["private_ranges_covered"] == ["10.0.0.0/8"]
+    assert by_uuid["covered"]["detail"]["blocking_rules"][0]["destination"] == "RFC1918"
+    assert out["coverage"]["aliases_read"] == 5
+    assert "TOPSECRET" not in str(out)
+
+
+def test_wide_open_pass_legacy_rules_and_older_alias_form():
+    old_alias = ('<aliases><alias><name>PRIV</name><type>network</type>'
+                 "<address>10.0.0.0/8 172.16.0.0/12 192.168.0.0/16</address></alias></aliases>")
+    legacy_xml = (
+        legacy(type_="block", interface="opt2", dest="<network>PRIV</network>", protocol="", descr="Block to PRIV")
+        + legacy(interface="opt2", dest="<any/>", protocol="", descr="Allow to internet")
+        + legacy(interface="opt3", dest="<any/>", protocol="", descr="no block")
+    )
+    out = configscan.review(config("", legacy=legacy_xml, extra=old_alias))
+    found = {f["rule"]["description"]: f["severity"] for f in out["findings"] if f["check"] == "wide_open_pass"}
+    assert found == {"Allow to internet": "info", "no block": "medium"}
+    assert out["coverage"]["aliases_read"] == 1

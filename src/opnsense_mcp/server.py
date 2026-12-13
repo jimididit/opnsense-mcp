@@ -547,8 +547,10 @@ def opn_config_review(
     by whether OPNsense generates its own pass rule (`rule_link` auto or registered: none is stored in the
     config). Findings concern a `rule` or a `port_forward`.
     The WAN interface (identifier wan) is checked for blocking bogon and private networks;
-    `coverage.wan_interface_found` says whether it was found and enabled. Outbound NAT rules and 1:1 NAT are
-    only counted.
+    `coverage.wan_interface_found` says whether it was found and enabled. Pass rules from an interface to any
+    destination are checked for isolation: earlier block rules on the same interface must cover the private
+    ranges (network and host aliases are resolved from the alias section; other alias types are not read).
+    Outbound NAT rules and 1:1 NAT are only counted.
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

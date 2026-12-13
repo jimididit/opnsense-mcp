@@ -186,6 +186,7 @@ def pf_findings(out):
 def test_port_forward_layout_from_the_lab_and_severities():
     xml = config("", extra="<nat><outbound><mode>automatic</mode></outbound>" + (
         nat(uuid="auto")  # layout as read from the lab
+        + nat(uuid="registered", extra="<pass>rule</pass>")  # lab: registered rule is not stored either
         + nat(uuid="manual", extra="<pass></pass>")
         + nat(uuid="alias", source="<network>Office_Hosts</network><port></port><not>0</not>")
         + nat(uuid="limited", source="<network>203.0.113.0/24</network><port></port><not>0</not>")
@@ -194,10 +195,10 @@ def test_port_forward_layout_from_the_lab_and_severities():
         + nat(uuid="exempt", nordr="1")
     ) + "</nat>")
     out = configscan.review(xml)
-    assert pf_findings(out) == {"auto": "high", "manual": "medium", "alias": "medium", "limited": "low",
+    assert pf_findings(out) == {"auto": "high", "registered": "high", "manual": "medium", "alias": "medium", "limited": "low",
                                 "redirect": "info"}
     cov = out["coverage"]
-    assert cov["port_forwards"] == 7 and cov["outbound_nat"] == {"mode": "automatic", "rules": 0}
+    assert cov["port_forwards"] == 8 and cov["outbound_nat"] == {"mode": "automatic", "rules": 0}
     first = next(f for f in out["findings"] if f["port_forward"]["uuid"] == "auto")
     pf = first["port_forward"]
     assert (pf["source"], pf["destination"], pf["destination_port"], pf["target"], pf["local_port"]) == (
@@ -215,8 +216,9 @@ def test_port_forward_older_stored_form_and_negation_and_1to1_counts():
                            "<outbound><mode>hybrid</mode><rule><interface>wan</interface></rule></outbound></nat>")
     out = configscan.review(xml)
     forwards = {f["port_forward"]["description"]: f for f in out["findings"] if f["check"] == "port_forward"}
-    assert forwards["old"]["severity"] == "medium" and forwards["old"]["port_forward"]["rule_link"] == "registered"
+    assert forwards["old"]["severity"] == "medium" and forwards["old"]["port_forward"]["rule_link"] == "linked"
     assert forwards["old"]["port_forward"]["source"] == "any"
-    assert forwards["fwd"]["severity"] == "medium" and forwards["fwd"]["port_forward"]["source_not"] is True
+    assert forwards["fwd"]["severity"] == "high" and forwards["fwd"]["port_forward"]["source_not"] is True
+    assert forwards["fwd"]["port_forward"]["rule_link"] == "registered"
     assert out["coverage"]["one_to_one_nat_rules"] == 1
     assert out["coverage"]["outbound_nat"] == {"mode": "hybrid", "rules": 1}

@@ -103,7 +103,9 @@ class PortForward:
     destination_port: str
     target: str
     local_port: str
-    rule_link: str  # "auto" = OPNsense adds its own pass rule, "registered" = a filter rule, "manual" = none
+    # "auto" and "registered": OPNsense generates the pass rule itself and none is stored in the config (lab);
+    # "linked": a stored filter rule is referenced (older form, unconfirmed); "manual": no pass rule is added.
+    rule_link: str
     reflection: str
     log: bool
     description: str
@@ -259,7 +261,12 @@ def port_forwards(root: Element) -> list[PortForward]:
         dest, dest_not, dest_port = _side(el, "destination", not_by_presence=False)
         linked = _text(el, "associated-rule-id", 40)
         mode = _text(el, "pass", 10) or ("pass" if linked == "pass" else "rule" if linked else "")
-        rule_link = {"pass": "auto", "rule": "registered"}.get(mode, "manual")
+        if mode == "pass" or linked == "pass":
+            rule_link = "auto"
+        elif linked:
+            rule_link = "linked"
+        else:
+            rule_link = "registered" if mode == "rule" else "manual"
         forwards.append(
             PortForward(
                 uuid=clean_text(el.get("uuid", ""), 36),
@@ -350,8 +357,8 @@ def check_port_forward(forwards: list[PortForward]) -> list[Finding]:
                                     "Port forward on an internal interface: a redirect, not an exposure.", pf))
             continue
         source = _address_kind(pf.source, pf.source_not)
-        if source == "any" and pf.rule_link == "auto":
-            severity, text = "high", ("Port forward on the WAN from any source with an automatic pass rule: it "
+        if source == "any" and pf.rule_link in ("auto", "registered"):
+            severity, text = "high", ("Port forward on the WAN from any source with a generated pass rule: it "
                                       "opens the port without a separate filter rule in the config.")
         elif source == "any":
             severity, text = "medium", ("Port forward on the WAN from any source: the matching filter rule is "

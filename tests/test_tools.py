@@ -372,14 +372,14 @@ def test_log_search_body_and_output(use_api, monkeypatch):
              "pid": "1", "facility": 1, "parser": "p"}, "junk"]})
 
     use_api(handler)
-    out = server.opn_firewall_log_search(search="block 1.2.3.4", since_hours=2, limit=10, page=2)
+    out = server.opn_firewall_log_search(search="block 1.2.3.4", since_hours=2, limit=10, page=3)
     method, path, body = seen[0]
     assert (method, path) == ("POST", "/api/diagnostics/log/core/filter")
-    assert json.loads(body) == {"rowCount": 10, "current": 2, "searchPhrase": "block 1.2.3.4",
+    assert json.loads(body) == {"rowCount": 10, "current": 3, "searchPhrase": "block 1.2.3.4",
                                 "validFrom": 1_000_000 - 7200}
-    assert (out["page"], out["returned"]) == (2, 1)
+    assert (out["page"], out["returned"]) == (3, 1)
     assert "total" not in out and "total_rows" not in out
-    assert out["has_more"] is True  # 100 counted > offset 10 + limit 10
+    assert out["has_more"] is True  # 100 counted > offset 20 + limit 10
     entry = out["entries"][0]
     assert len(entry["line"]) == 500 and "pid" not in entry and entry["rnum"] == 1
 
@@ -415,3 +415,16 @@ def test_log_search_403_and_bad_shape(use_api):
 def test_log_search_has_more(use_api, counted, expected):
     use_api(lambda r: httpx.Response(200, json={"total_rows": counted, "rows": []}))
     assert server.opn_firewall_log_search(limit=20)["has_more"] is expected
+
+
+def test_log_search_page_two_drops_repeated_first_entry(use_api):
+    rows = [{"rnum": n, "line": str(n)} for n in (5, 6, 7)]
+    use_api(lambda r: httpx.Response(200, json={"total_rows": 11, "rows": rows}))
+    two = server.opn_firewall_log_search(limit=3, page=2)
+    assert [e["line"] for e in two["entries"]] == ["6", "7"]
+    use_api(lambda r: httpx.Response(200, json={"total_rows": 11, "rows": rows}))
+    three = server.opn_firewall_log_search(limit=3, page=3)
+    assert [e["line"] for e in three["entries"]] == ["5", "6", "7"]
+    use_api(lambda r: httpx.Response(200, json={"total_rows": 4, "rows": rows}))
+    one = server.opn_firewall_log_search(limit=3, page=1)
+    assert [e["line"] for e in one["entries"]] == ["5", "6", "7"]

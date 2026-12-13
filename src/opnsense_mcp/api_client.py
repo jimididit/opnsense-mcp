@@ -61,6 +61,7 @@ ENDPOINTS: dict[str, Endpoint] = {
     "ndp_table": Endpoint("diagnostics/interface/get_ndp"),
     "interface_statistics": Endpoint("diagnostics/interface/get_interface_statistics"),
     "firewall_log": Endpoint("diagnostics/firewall/log"),
+    "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
 }
 
 

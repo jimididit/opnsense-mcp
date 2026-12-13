@@ -242,3 +242,59 @@ def test_firewall_log_bad_shape(use_api):
     use_api(lambda r: httpx.Response(200, json={"rows": []}))
     with pytest.raises(ac.ApiError):
         server.opn_firewall_log()
+
+
+def _state(n, **extra):
+    row = {"src_addr": "192.168.71.1", "src_port": str(5000 + n), "dst_addr": "192.168.71.2", "dst_port": "443",
+           "nat_addr": "", "nat_port": "", "proto": "tcp", "ipproto": "inet", "direction": "in",
+           "interface": "lan", "state": "ESTABLISHED:ESTABLISHED", "age": "00:00:10", "expires": "23:59:50",
+           "pkts": "5", "bytes": "900", "gateway": "", "label": "anti-lockout rule", "descr": "d",
+           "id": "abc", "flags": "x"}
+    row.update(extra)
+    return row
+
+
+def test_pf_states_ok(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path, r.content))
+        return httpx.Response(200, json={"total": 7, "rowCount": 3, "current": 1,
+                                         "rows": [_state(1), _state(2), _state(3), "junk"]})
+
+    use_api(handler)
+    out = server.opn_pf_states(limit=2)
+    assert seen == [("POST", "/api/diagnostics/firewall/query_states", b'{"current":1,"rowCount":2}')]
+    assert (out["total"], out["returned"]) == (7, 2)
+    assert out["entries"][0]["src_port"] == "5001" and out["entries"][0]["label"] == "anti-lockout rule"
+    assert "id" not in out["entries"][0] and "flags" not in out["entries"][0]
+
+
+def test_pf_states_truncation(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": [_state(1, descr="y" * 500)]}))
+    assert len(server.opn_pf_states()["entries"][0]["descr"]) == 200
+
+
+@pytest.mark.parametrize("bad", [0, 501, -1, True, "5"])
+def test_pf_states_bad_limit(use_api, bad):
+    use_api(lambda r: httpx.Response(200, json={"rows": []}))
+    with pytest.raises(ValueError):
+        server.opn_pf_states(limit=bad)
+
+
+def test_pf_states_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_pf_states()
+
+
+def test_pf_states_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_pf_states()
+
+
+def test_state_control_endpoints_not_registered():
+    paths = {ep.path for ep in ac.ENDPOINTS.values()}
+    for p in ["del_state", "kill_states", "flush_sources", "flush_states", "flush_pf_top_cache"]:
+        assert f"diagnostics/firewall/{p}" not in paths

@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -312,3 +314,96 @@ def test_log_clear_endpoints_blocked():
         with pytest.raises(ac.BlockedEndpoint):
             ac.check_path(p)
     assert ac.check_path("diagnostics/log/core/filter") == "diagnostics/log/core/filter"
+
+
+def test_interface_and_log_control_endpoints_not_registered():
+    paths = {ep.path for ep in ac.ENDPOINTS.values()}
+    for p in ["interfaces/overview/reload_interface", "interfaces/overview/export",
+              "diagnostics/log/core/filter/clear"]:
+        assert p not in paths
+
+
+def _iface(**extra):
+    row = {"identifier": "wan", "description": "WAN", "device": "em0", "status": "up", "macaddr": "00:0c:29:ff:cb:ea",
+           "addr4": "192.168.91.128/24", "addr6": "", "mtu": "1500", "media": "1000baseT", "link_type": "dhcp",
+           "link_typev6": "none", "enabled": True, "is_physical": True, "vlan_tag": None,
+           "config": {"wireless": {"passphrase": "SECRET"}}, "routes": ["x"]}
+    row.update(extra)
+    return row
+
+
+def test_interfaces_ok_and_config_left_out(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json={"total": 2, "rows": [_iface(), _iface(vlan_tag=10, enabled=False), "x"]})
+
+    use_api(handler)
+    out = server.opn_interfaces()
+    assert seen == [("GET", "/api/interfaces/overview/interfaces_info")]
+    assert out["total"] == 2
+    first, second = out["entries"]
+    assert first["device"] == "em0" and first["enabled"] is True and first["vlan_tag"] == ""
+    assert second["vlan_tag"] == "10" and second["enabled"] is False
+    assert "config" not in first and "routes" not in first and "SECRET" not in str(out)
+
+
+def test_interfaces_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_interfaces()
+
+
+def test_interfaces_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_interfaces()
+
+
+def test_log_search_body_and_output(use_api, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server.time, "time", lambda: 1_000_000.0)
+
+    def handler(r):
+        seen.append((r.method, r.url.path, r.content))
+        return httpx.Response(200, json={"total": 9, "total_rows": 100, "current": 2, "rows": [
+            {"rnum": 1, "timestamp": "t", "severity": "info", "process_name": "filterlog", "line": "x" * 900,
+             "pid": "1", "facility": 1, "parser": "p"}, "junk"]})
+
+    use_api(handler)
+    out = server.opn_firewall_log_search(search="block 1.2.3.4", since_hours=2, limit=10, page=2)
+    method, path, body = seen[0]
+    assert (method, path) == ("POST", "/api/diagnostics/log/core/filter")
+    assert json.loads(body) == {"rowCount": 10, "current": 2, "searchPhrase": "block 1.2.3.4",
+                                "validFrom": 1_000_000 - 7200}
+    assert (out["total"], out["total_rows"], out["page"], out["returned"]) == (9, 100, 2, 1)
+    entry = out["entries"][0]
+    assert len(entry["line"]) == 500 and "pid" not in entry and entry["rnum"] == 1
+
+
+def test_log_search_defaults_send_no_filters(use_api):
+    seen = []
+    use_api(lambda r: seen.append(r.content) or httpx.Response(200, json={"rows": []}))
+    server.opn_firewall_log_search()
+    assert json.loads(seen[0]) == {"rowCount": 50, "current": 1}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"search": "a;b"}, {"search": "$(x)"}, {"search": "x" * 201}, {"search": "a\nb"}, {"search": 5},
+    {"since_hours": 0}, {"since_hours": 8761}, {"since_hours": True}, {"since_hours": "2"},
+    {"limit": 0}, {"limit": 501}, {"page": 0}, {"page": True},
+])
+def test_log_search_rejects_bad_input(use_api, kwargs):
+    use_api(lambda r: httpx.Response(200, json={"rows": []}))
+    with pytest.raises(ValueError):
+        server.opn_firewall_log_search(**kwargs)
+
+
+def test_log_search_403_and_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_firewall_log_search()
+    use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_firewall_log_search()

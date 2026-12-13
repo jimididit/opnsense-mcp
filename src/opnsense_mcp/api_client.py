@@ -63,6 +63,8 @@ ENDPOINTS: dict[str, Endpoint] = {
     "interface_statistics": Endpoint("diagnostics/interface/get_interface_statistics"),
     "firewall_log": Endpoint("diagnostics/firewall/log"),
     "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
+    "interfaces_info": Endpoint("interfaces/overview/interfaces_info"),
+    "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
 }
 
 

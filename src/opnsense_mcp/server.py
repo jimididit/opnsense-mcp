@@ -8,15 +8,25 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
 from .api_client import ApiError, OPNsenseAPI
 from .config import load_config
 from .logparse import Aggregator, PassReview
 
 mcp = FastMCP("opnsense")
+
+# Every tool only reads: say so in the tool definition (clients can use this for approval behaviour).
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+
+# Input limits are also checked by hand in each tool; these make them visible in the tool schema.
+Limit = Annotated[int, Field(ge=1, le=500, description="Maximum rows to return, 1-500")]
+SinceHours = Annotated[int, Field(ge=1, le=8760, description="Look back this many hours, 1-8760")]
+MaxRows = Annotated[int, Field(ge=1, le=50_000, description="Row budget for the scan, 1-50000")]
+TopN = Annotated[int, Field(ge=1, le=25, description="Entries per top list, 1-25")]
 _api: OPNsenseAPI | None = None
 
 
@@ -38,7 +48,7 @@ def _as_bool(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_system_status() -> dict[str, Any]:
     """Firmware/version info for the firewall (read-only). Needs 'System: Firmware'."""
     data = _as_dict(_get_api().call("firmware_status"))
@@ -50,7 +60,7 @@ def opn_system_status() -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_services() -> dict[str, Any]:
     """List services and whether each is running (read-only). Needs 'Status: Services'.
 
@@ -74,7 +84,7 @@ def opn_services() -> dict[str, Any]:
     return {"total": data.get("total", len(services)), "services": services}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_gateways() -> dict[str, Any]:
     """Gateway status: address, monitor IP, state, delay, loss (read-only). Needs 'System: Gateways'.
 
@@ -90,7 +100,7 @@ def opn_gateways() -> dict[str, Any]:
     return {"status": status if isinstance(status, str) else None, "gateways": gateways}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_arp() -> dict[str, Any]:
     """ARP table: IP, MAC, interface, vendor, hostname (read-only). Needs 'Diagnostics: ARP Table'.
 
@@ -105,7 +115,7 @@ def opn_arp() -> dict[str, Any]:
     return {"total": len(entries), "entries": entries}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_ndp() -> dict[str, Any]:
     """IPv6 neighbor (NDP) table: IP, MAC, interface, vendor (read-only). Needs 'Diagnostics: NDP Table'.
 
@@ -119,7 +129,7 @@ def opn_ndp() -> dict[str, Any]:
     return {"total": len(entries), "entries": entries}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_interface_stats() -> dict[str, Any]:
     """Per-interface traffic counters: packets, bytes, errors, drops (read-only). Needs 'Diagnostics: Netstat'.
 
@@ -150,8 +160,8 @@ def _check_limit(limit: Any) -> None:
         raise ValueError(f"limit must be an integer from 1 to {_MAX_LIMIT}")
 
 
-@mcp.tool()
-def opn_firewall_log(limit: int = 50) -> dict[str, Any]:
+@mcp.tool(annotations=_READ_ONLY)
+def opn_firewall_log(limit: Limit = 50) -> dict[str, Any]:
     """Recent firewall (pf) log entries, first `limit` rows as returned (1-500, default 50). Read-only.
 
     Needs 'Diagnostics: Logs: Firewall: Live View'. Row order is as the firewall returns it.
@@ -179,8 +189,8 @@ def _state_value(value: Any) -> str | list[str]:
     return str(value)[:_MAX_LEN]
 
 
-@mcp.tool()
-def opn_pf_states(limit: int = 50) -> dict[str, Any]:
+@mcp.tool(annotations=_READ_ONLY)
+def opn_pf_states(limit: Limit = 50) -> dict[str, Any]:
     """Current firewall (pf) connection states, first `limit` rows (1-500, default 50). Read-only.
 
     Needs 'Diagnostics: Show States'. That privilege also allows deleting and flushing states; this tool
@@ -200,7 +210,7 @@ _IFACE_FIELDS = ("identifier", "description", "device", "status", "macaddr", "ad
                  "link_type", "link_typev6")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_interfaces() -> dict[str, Any]:
     """Interface overview: device, status, MAC, addresses, MTU, media (read-only). Needs 'Status: Interfaces'.
 
@@ -237,9 +247,15 @@ _LINE_MAX_LEN = 500
 _MAX_SINCE_HOURS = 24 * 365
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_firewall_log_search(
-    search: str = "", since_hours: int | None = None, limit: int = 50, page: int = 1
+    search: Annotated[
+        str, Field(max_length=200, pattern=r"^[A-Za-z0-9 .:,_/=@\[\]-]*$",
+                   description="Words that must all appear (case-insensitive AND)")
+    ] = "",
+    since_hours: Annotated[int | None, Field(ge=1, le=8760, description="Only entries newer than N hours")] = None,
+    limit: Limit = 50,
+    page: Annotated[int, Field(ge=1, description="Page number, starting at 1")] = 1,
 ) -> dict[str, Any]:
     """Search the firewall log file (read-only): raw log lines, paged, optionally limited to recent hours.
 
@@ -340,9 +356,12 @@ def _scan_log(api: OPNsenseAPI, since_hours: int, max_rows: int, add: Callable[[
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def opn_log_summary(
-    since_hours: int = 24, max_rows: int = 20_000, top_n: int = 10, include_pass: bool = False
+    since_hours: SinceHours = 24,
+    max_rows: MaxRows = 20_000,
+    top_n: TopN = 10,
+    include_pass: Annotated[bool, Field(description="Include allowed traffic in the top lists")] = False,
 ) -> dict[str, Any]:
     """Summarise the firewall log for the last `since_hours` hours (read-only). Aggregates only, no raw lines.
 
@@ -435,8 +454,10 @@ def _rule_labels(api: OPNsenseAPI) -> tuple[dict[str, str], str]:
     return labels, "live view, last 1000 rows only"
 
 
-@mcp.tool()
-def opn_log_pass_review(since_hours: int = 24, max_rows: int = 20_000, top_n: int = 10) -> dict[str, Any]:
+@mcp.tool(annotations=_READ_ONLY)
+def opn_log_pass_review(
+    since_hours: SinceHours = 24, max_rows: MaxRows = 20_000, top_n: TopN = 10
+) -> dict[str, Any]:
     """Review ALLOWED (pass) traffic in the firewall log for the last `since_hours` hours (read-only).
 
     Needs 'Diagnostics: Logs: Firewall: Plain View', 'Status: Interfaces' and, for rule labels,
@@ -474,8 +495,8 @@ _ISO_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)")
 _HISTORY_TEXT_MAX = 200
 
 
-@mcp.tool()
-def opn_config_history(limit: int = 50) -> dict[str, Any]:
+@mcp.tool(annotations=_READ_ONLY)
+def opn_config_history(limit: Limit = 50) -> dict[str, Any]:
     """List saved configuration revisions of this firewall, newest first (read-only). No config content.
 
     Needs 'Diagnostics: Configuration History'. That privilege also allows restoring and deleting

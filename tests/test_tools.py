@@ -676,3 +676,24 @@ def test_config_history_403_bad_shape_bad_limit(use_api):
     for bad in (0, 501, True, "5"):
         with pytest.raises(ValueError):
             server.opn_config_history(limit=bad)
+
+
+def test_every_tool_is_declared_read_only_and_schemas_show_limits():
+    import asyncio
+
+    from fastmcp import Client
+
+    async def fetch():
+        async with Client(server.mcp) as client:
+            return await client.list_tools()
+
+    tools = {t.name: t for t in asyncio.run(fetch())}
+    assert len(tools) == 13
+    for tool in tools.values():
+        a = tool.annotations
+        assert a is not None and a.readOnlyHint is True and a.destructiveHint is False, tool.name
+        assert a.idempotentHint is True and a.openWorldHint is False, tool.name
+    limit = tools["opn_firewall_log"].inputSchema["properties"]["limit"]
+    assert (limit["minimum"], limit["maximum"]) == (1, 500)
+    props = tools["opn_log_summary"].inputSchema["properties"]
+    assert props["max_rows"]["maximum"] == 50_000 and props["top_n"]["maximum"] == 25

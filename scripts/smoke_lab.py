@@ -136,6 +136,48 @@ def _management_shapes(root: Any) -> dict[str, Any]:
     return out
 
 
+def _plain_children(el: Any, hide: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Tag names plus short values of an element's direct children; names in hide print as (set) or (empty)."""
+    item: dict[str, Any] = {"tags": [c.tag for c in el]}
+    for child in el:
+        if len(child) == 0:
+            text = (child.text or "").strip()
+            item[child.tag] = ("(set)" if text else "(empty)") if child.tag in hide else text[:60]
+    return item
+
+
+def _tag_paths(el: Any, prefix: str) -> Any:
+    for child in el:
+        path = f"{prefix}/{child.tag}"
+        yield path
+        yield from _tag_paths(child, path)
+
+
+def _services_shapes(root: Any) -> dict[str, Any]:
+    """Layout of the logging and exposed-service settings (default block logging, syslog, anti-lockout, DNS, NTP).
+    Plain values only; destination host names, community strings and secrets print as (set). Lab diagnostic only."""
+    secret = frozenset({"hostname", "certificate", "password", "community", "rfc5424"})
+    out: dict[str, Any] = {}
+    for path in ("syslog", "ntpd", "dnsmasq", "OPNsense/Syslog/general", "OPNsense/Firewall/Filter/general",
+                 "OPNsense/unboundplus/general", "OPNsense/unboundplus/forwarding"):
+        el = root.find(path)
+        out[path] = None if el is None else _plain_children(el, secret)
+    destinations = root.findall("OPNsense/Syslog/destinations/destination")
+    first = [_plain_children(d, secret) for d in destinations[:3]]
+    out["syslog destinations"] = {"count": len(destinations), "first": first}
+    anti = root.find("system/disableantilockout")
+    out["system/disableantilockout"] = None if anti is None else (anti.text or "")[:20]
+    for tag in ("noantilockout", "disablechecksumoffloading"):
+        el = root.find(f"system/webgui/{tag}")
+        out[f"system/webgui/{tag}"] = None if el is None else (el.text or "")[:20]
+    # Every element path in the document, names only (no text, no attributes), to diff between two runs of the lab.
+    out["all_tag_paths"] = sorted({path for path in _tag_paths(root, "")})
+    out["root tags with upnp, snmp or similar"] = sorted(
+        {e.tag for e in root.iter() if any(k in e.tag.lower() for k in ("upnp", "snmp", "miniupnpd", "netsnmp"))}
+    )
+    return out
+
+
 _ALIAS_PATHS = ("OPNsense/Firewall/Alias/aliases/alias", "aliases/alias")
 
 
@@ -178,6 +220,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "interfaces": _interface_shapes(root),
         "aliases": _alias_shapes(root),
         "management": _management_shapes(root),
+        "services": _services_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

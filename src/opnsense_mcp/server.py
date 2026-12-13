@@ -347,7 +347,8 @@ def opn_log_summary(
 
     Needs 'Diagnostics: Logs: Firewall: Plain View'. Reads up to `max_rows` log lines (1-50000, default
     20000), newest first, and returns counts by action, interface and direction, counts per hour (per day
-    above 48 hours), top rules (by rule id, with the rule numbers seen), top sources, services and flows (blocked traffic only, or all traffic when
+    above 48 hours), top rules (by rule id, with the rule numbers seen), top sources, services and flows
+    (blocked traffic only, or all traffic when
     `include_pass` is true), and `scan_signal`: blocked sources ranked by distinct destination ports and
     hosts (a count, not a verdict). `top_n` is 1-25. `window.status` 'truncated' means the row budget or
     page limit stopped the read, so the figures cover only the newest part (see `oldest`). 'complete' means

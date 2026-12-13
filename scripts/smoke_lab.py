@@ -52,6 +52,35 @@ def _parse_args(pairs: list[str]) -> dict[str, Any]:
     return out
 
 
+_RULE_PATHS = (
+    "filter/rule", "OPNsense/Firewall/Filter/rules/rule", "nat/rule", "OPNsense/Firewall/Filter/snatrules/rule",
+)
+
+
+def _rule_shapes(root: Any) -> dict[str, Any]:
+    """Firewall rule layout for check design: per rule location, how many rules, and for each rule the tag
+    names and the values of fields that are not secrets (action, interface, log, protocol, source, destination,
+    description). Lab diagnostic only."""
+    plain = {"type", "action", "interface", "log", "enabled", "disabled", "protocol", "ipprotocol", "direction",
+             "quick", "descr", "description", "sequence", "statetype", "floating", "gateway"}
+    out: dict[str, Any] = {}
+    for path in _RULE_PATHS:
+        rules = root.findall(path)
+        if not rules:
+            continue
+        shown = []
+        for rule in rules[:15]:
+            item: dict[str, Any] = {"uuid": rule.get("uuid", ""), "tags": [c.tag for c in rule]}
+            for child in rule:
+                if child.tag in plain:
+                    item[child.tag] = (child.text or "")[:80]
+                elif child.tag.startswith(("source", "destination")) or child.tag in {"target", "local-port"}:
+                    item[child.tag] = {c.tag: (c.text or "")[:60] for c in child} or (child.text or "")[:60]
+            shown.append(item)
+        out[path] = {"count": len(rules), "first_rules": shown}
+    return out
+
+
 def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
     """Shape of a raw XML body: size, content type, file name, root tag and the NAMES of its direct children.
     Never prints any element text, attribute or value."""
@@ -66,6 +95,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "filename": body.filename,
         "root_tag": root.tag,
         "child_tags": [child.tag for child in root],
+        "rules": _rule_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

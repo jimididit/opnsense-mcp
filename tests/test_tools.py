@@ -63,3 +63,35 @@ def test_service_control_endpoints_blocked():
     for p in ["core/service/start/unbound", "core/service/stop/unbound", "core/service/restart/unbound"]:
         with pytest.raises(ac.BlockedEndpoint):
             ac.check_path(p)
+
+
+def test_gateways_ok(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json={"status": "ok", "items": [
+            {"name": "WAN_DHCP", "address": "192.168.91.2", "monitor": "192.168.91.2", "status": "none",
+             "status_translated": "Online", "delay": "0.5 ms", "loss": "0.0 %", "stddev": 0.2},
+            "junk",
+        ]})
+
+    use_api(handler)
+    out = server.opn_gateways()
+    assert seen == [("GET", "/api/routes/gateway/status")]
+    assert out["status"] == "ok"
+    assert out["gateways"] == [{"name": "WAN_DHCP", "address": "192.168.91.2", "monitor": "192.168.91.2",
+                                "status": "none", "status_translated": "Online", "delay": "0.5 ms",
+                                "loss": "0.0 %", "stddev": "0.2"}]
+
+
+def test_gateways_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_gateways()
+
+
+def test_gateways_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"items": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_gateways()

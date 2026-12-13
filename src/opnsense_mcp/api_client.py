@@ -34,6 +34,7 @@ BLOCKED_PATTERNS = [
     re.compile(r"^core/service/(start|stop|restart)"),
     re.compile(r"^(auth|core/user)/"),
     re.compile(r"^diagnostics/log/[^/]+/[^/]+/clear"),  # never wipe logs (evidence)
+    re.compile(r"^firewall/migration/flush", re.IGNORECASE),  # deletes all legacy rules / legacy outbound NAT
 ]
 
 

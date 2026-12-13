@@ -66,8 +66,8 @@ ENDPOINTS: dict[str, Endpoint] = {
     "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
     "interfaces_info": Endpoint("interfaces/overview/interfaces_info"),
     "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
-    "backup_providers": Endpoint("core/backup/providers"),  # unverified
-    "backup_list": Endpoint("core/backup/backups"),  # unverified; suffix is the host id, "this"
+    "backup_providers": Endpoint("core/backup/providers"),  # probe only: no tool uses it
+    "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
 }
 
 

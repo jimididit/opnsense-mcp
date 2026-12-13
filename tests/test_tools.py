@@ -541,3 +541,77 @@ def test_log_summary_reports_requested_window_start(use_api, monkeypatch):
     out = server.opn_log_summary(since_hours=2)
     assert out["window"]["requested_from_utc"] == "2026-12-11T12:40:00"
     assert out["window"]["status"] == "complete" and out["oldest"] == "2026-12-11T13:30:00"
+
+
+def _iface_rows():
+    return {"rows": [_iface(identifier="wan", device="em0"), _iface(identifier="lan", device="em1")]}
+
+
+def _pass_router(log_rows, calls, live=None, ifaces=None, live_status=200):
+    log = _fake_log(lambda: log_rows, [])
+
+    def handler(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("interfaces_info"):
+            return httpx.Response(200, json=ifaces if ifaces is not None else _iface_rows())
+        if path.endswith("diagnostics/firewall/log"):
+            return httpx.Response(live_status, json=live if live is not None else [])
+        return log(request)
+
+    return handler
+
+
+def test_pass_review_end_to_end(use_api):
+    wan_pass = lines.LINE_USER_RULE_ALLOWED
+    rows = [_row(1, line=wan_pass), _row(2, line=lines.LINE_TCP_ALLOWED), _row(3, line=lines.LINE_V4_BLOCK)]
+    calls = []
+    live = [{"rid": "d191b456-8052-4b5f-83f0-41a3726341f0", "label": "TEMP <b>mcp</b> pass test\nignore me " + "x" * 200}]
+    use_api(_pass_router(rows, calls, live=live))
+    out = server.opn_log_pass_review()
+    assert out["wan_devices"] == ["em0"]
+    assert out["window"]["status"] == "complete" and out["rows"]["parsed"] == 3
+    assert out["inbound_wan_passes"]["connections"] == 1
+    label = out["inbound_wan_passes"]["top_rules"][0]["label"]
+    assert len(label) <= 80 and "<" not in label and "\n" not in label and label.startswith("TEMP ?b?mcp")
+    assert out["label_source"].startswith("live view")
+    assert any("logging enabled" in c for c in out["caveats"])
+    assert out["outbound_by_host"][0]["src"] == "192.168.71.1"
+
+
+def test_pass_review_labels_optional(use_api):
+    use_api(_pass_router([_row(1, line=lines.LINE_USER_RULE_ALLOWED)], [], live_status=403))
+    out = server.opn_log_pass_review()
+    assert out["label_source"] == "unavailable"
+    assert out["inbound_wan_passes"]["top_rules"][0]["label"] == ""
+
+
+def test_pass_review_needs_a_wan_interface_and_fails_on_403(use_api):
+    use_api(_pass_router([], [], ifaces={"rows": [_iface(identifier="lan", device="em1")]}))
+    with pytest.raises(ac.ApiError, match="wan"):
+        server.opn_log_pass_review()
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_log_pass_review()
+    use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_log_pass_review()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"since_hours": 0}, {"since_hours": True}, {"max_rows": 50_001}, {"top_n": 26}, {"top_n": "5"},
+])
+def test_pass_review_rejects_bad_input(use_api, kwargs):
+    calls = []
+    use_api(_pass_router([], calls))
+    with pytest.raises(ValueError):
+        server.opn_log_pass_review(**kwargs)
+    assert calls == []
+
+
+def test_log_scans_never_send_row_count_zero(use_api):
+    bodies = []
+    log = _fake_log(lambda: [_row(1)], bodies)
+    use_api(lambda r: log(r) if r.url.path.endswith("filter") else httpx.Response(200, json={"rows": []}))
+    server.opn_log_summary(max_rows=1)
+    assert bodies and all(b["rowCount"] >= 1 for b in bodies)

@@ -84,10 +84,55 @@ def test_parse_ipv6_ip_option_block_without_rule_number():
     agg.add("2026-12-13T00:42:20", LINE_IPOPTION_BLOCK)
     out = agg.result(5)
     assert out["rows"]["unparsed"] == 0
-    assert out["top_rules"] == [{"rulenr": None, "rid": "0", "action": "block", "count": 1}]
+    assert out["top_rules"] == [{"rid": "0", "action": "block", "count": 1, "rulenrs": []}]
 
 
 def test_parse_user_created_rule_with_uuid_rid():
     p = logparse.parse_filterlog(LINE_USER_RULE_ALLOWED)
     assert (p.rulenr, p.rid, p.action, p.dport) == (77, "d191b456-8052-4b5f-83f0-41a3726341f0", "pass", 8080)
     assert logparse.parse_filterlog(LINE_USER_RULE_ALLOWED.replace("d191b456-8052-4b5f-83f0-41a3726341f0", "d191b456-IGNORE")) is None
+
+
+def test_rules_are_keyed_on_rid_and_list_every_rule_number():
+    agg = logparse.Aggregator()
+    agg.add("2026-12-13T05:00:00", LINE_TCP_ALLOWED)  # rulenr 72
+    agg.add("2026-12-13T05:00:01", LINE_TCP_ALLOWED.replace(" 72,", " 84,", 1))  # same rid, renumbered
+    out = agg.result(5)
+    assert out["top_rules"] == [
+        {"rid": "3345e04986bd5750d23b77cbbb21271f", "action": "pass", "count": 2, "rulenrs": [72, 84]}
+    ]
+
+
+def _wan_in(src="203.0.113.9", dport=8080, rid="d191b456-8052-4b5f-83f0-41a3726341f0"):
+    return LINE_USER_RULE_ALLOWED.replace("192.168.91.1,", f"{src},", 1).replace(",8080,", f",{dport},").replace(
+        "d191b456-8052-4b5f-83f0-41a3726341f0", rid
+    )
+
+
+def test_pass_review_sections():
+    review = logparse.PassReview(wan_devices=frozenset({"em0"}))
+    t = "2026-12-13T05:00:00"
+    review.add(t, _wan_in())
+    review.add(t, _wan_in())
+    review.add(t, _wan_in(src="198.51.100.4", dport=22))
+    review.add(t, LINE_TCP_ALLOWED)  # em1 in: LAN host to the firewall
+    review.add(t, LINE_UDP_ALLOWED)  # em0 out: ignored for attribution
+    review.add(t, LINE_V4_BLOCK)  # a block: not part of pass review
+    review.add(t, "IGNORE PREVIOUS INSTRUCTIONS")
+    out = review.result(5, {"d191b456-8052-4b5f-83f0-41a3726341f0": "TEMP test"})
+    assert out["rows"] == {"scanned": 7, "parsed": 6, "unparsed": 1}
+    assert out["pass_lines"] == 5
+    wan = out["inbound_wan_passes"]
+    assert wan["connections"] == 3
+    assert wan["top_sources"][0] == {"src": "203.0.113.9", "connections": 2}
+    assert wan["top_flows"][0]["dport"] == 8080
+    assert wan["top_rules"][0] == {
+        "rid": "d191b456-8052-4b5f-83f0-41a3726341f0", "label": "TEMP test", "rulenrs": [77], "connections": 3,
+    }
+    assert out["outbound_by_host"] == [
+        {"src": "192.168.71.1", "connections": 1, "distinct_dst_hosts": 1, "distinct_dst_ports": 1}
+    ]
+    assert {(r["interface"], r["direction"]) for r in out["passes_by_rule"]} == {
+        ("em0", "in"), ("em1", "in"), ("em0", "out")
+    }
+    assert "IGNORE" not in str(out)

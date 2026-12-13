@@ -115,7 +115,8 @@ class Aggregator:
     actions: Counter[str] = field(default_factory=Counter)
     interfaces: Counter[tuple[str, str]] = field(default_factory=Counter)
     buckets: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
-    rules: Counter[tuple[int | None, str, str]] = field(default_factory=Counter)
+    rules: Counter[tuple[str, str]] = field(default_factory=Counter)  # (rid, action); rule numbers can shift
+    rule_numbers: dict[tuple[str, str], set[int]] = field(default_factory=lambda: defaultdict(set))
     sources: Counter[str] = field(default_factory=Counter)
     services: Counter[tuple[str, int | None]] = field(default_factory=Counter)
     flows: Counter[tuple[str, str, int | None, str]] = field(default_factory=Counter)
@@ -140,7 +141,9 @@ class Aggregator:
         self.actions[packet.action] += 1
         self.interfaces[(packet.interface, packet.direction)] += 1
         self.buckets[bucket][group] += 1
-        self.rules[(packet.rulenr, packet.rid, packet.action)] += 1
+        self.rules[(packet.rid, packet.action)] += 1
+        if packet.rulenr is not None:
+            self.rule_numbers[(packet.rid, packet.action)].add(packet.rulenr)
         if self.top_scope == "all" or blocked:
             self.sources[packet.src] += 1
             self.services[(packet.proto, packet.dport)] += 1
@@ -166,7 +169,8 @@ class Aggregator:
             ],
             "by_period": {k: dict(v) for k, v in sorted(self.buckets.items())},
             "top_rules": [
-                {"rulenr": r, "rid": rid, "action": a, "count": c} for (r, rid, a), c in _top(self.rules, top_n)
+                {"rid": rid, "action": a, "count": c, "rulenrs": sorted(self.rule_numbers.get((rid, a), ()))[:10]}
+                for (rid, a), c in _top(self.rules, top_n)
             ],
             "top_sources": [{"src": s, "count": c} for s, c in _top(self.sources, top_n)],
             "top_services": [{"proto": p, "dport": d, "count": c} for (p, d), c in _top(self.services, top_n)],
@@ -182,5 +186,99 @@ class Aggregator:
                     "distinct_dst_hosts": len(self.src_hosts[s]),
                 }
                 for s in scan
+            ],
+        }
+
+
+@dataclass
+class PassReview:
+    """Counts allowed (pass) traffic: inbound on WAN devices, per rule, and outbound by internal host.
+
+    A pass line is logged once per connection (when pf creates the state), unlike block lines, which are one
+    per packet. pf logs a pass only for rules with logging enabled, so absence of a pass line proves nothing.
+    """
+
+    wan_devices: frozenset[str]
+    scanned: int = 0
+    parsed: int = 0
+    unparsed: int = 0
+    passes: int = 0
+    newest: str = ""
+    oldest: str = ""
+    wan_in_sources: Counter[str] = field(default_factory=Counter)
+    wan_in_flows: Counter[tuple[str, str, int | None, str]] = field(default_factory=Counter)
+    wan_in_rules: Counter[str] = field(default_factory=Counter)
+    rules: Counter[tuple[str, str, str]] = field(default_factory=Counter)  # (rid, interface, direction)
+    rule_numbers: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
+    hosts: Counter[str] = field(default_factory=Counter)
+    host_dsts: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    host_ports: dict[str, set[tuple[str, int]]] = field(default_factory=lambda: defaultdict(set))
+    host_flows: Counter[tuple[str, str, int | None, str]] = field(default_factory=Counter)
+
+    def add(self, timestamp: object, line: object) -> None:
+        self.scanned += 1
+        packet = parse_filterlog(line) if isinstance(line, str) else None
+        if packet is None:
+            self.unparsed += 1
+            return
+        self.parsed += 1
+        ts = timestamp[:19] if isinstance(timestamp, str) and _TS_RE.match(timestamp) else ""
+        if ts:
+            self.newest = max(self.newest, ts)
+            self.oldest = min(self.oldest, ts) if self.oldest else ts
+        if packet.action != "pass":
+            return
+        self.passes += 1
+        self.rules[(packet.rid, packet.interface, packet.direction)] += 1
+        if packet.rulenr is not None:
+            self.rule_numbers[packet.rid].add(packet.rulenr)
+        flow = (packet.src, packet.dst, packet.dport, packet.proto)
+        if packet.direction != "in":
+            return  # on a WAN-out pass the source is already NAT-rewritten; attribute by the inbound LAN line
+        if packet.interface in self.wan_devices:
+            self.wan_in_sources[packet.src] += 1
+            self.wan_in_flows[flow] += 1
+            self.wan_in_rules[packet.rid] += 1
+        else:
+            self.hosts[packet.src] += 1
+            self.host_dsts[packet.src].add(packet.dst)
+            self.host_flows[flow] += 1
+            if packet.dport is not None:
+                self.host_ports[packet.src].add((packet.proto, packet.dport))
+
+    def result(self, top_n: int, labels: dict[str, str]) -> dict[str, Any]:
+        def rule_row(rid: str, count: int) -> dict[str, Any]:
+            return {"rid": rid, "label": labels.get(rid, ""), "rulenrs": sorted(self.rule_numbers.get(rid, ()))[:10],
+                    "connections": count}
+
+        return {
+            "rows": {"scanned": self.scanned, "parsed": self.parsed, "unparsed": self.unparsed},
+            "oldest": self.oldest or None,
+            "newest": self.newest or None,
+            "pass_lines": self.passes,
+            "inbound_wan_passes": {
+                "connections": sum(self.wan_in_sources.values()),
+                "top_sources": [{"src": s, "connections": c} for s, c in _top(self.wan_in_sources, top_n)],
+                "top_flows": [
+                    {"src": s, "dst": d, "dport": dp, "proto": p, "connections": c}
+                    for (s, d, dp, p), c in _top(self.wan_in_flows, top_n)
+                ],
+                "top_rules": [rule_row(rid, c) for rid, c in _top(self.wan_in_rules, top_n)],
+            },
+            "passes_by_rule": [
+                {**rule_row(rid, c), "interface": i, "direction": d} for (rid, i, d), c in _top(self.rules, top_n)
+            ],
+            "outbound_by_host": [
+                {
+                    "src": h,
+                    "connections": c,
+                    "distinct_dst_hosts": len(self.host_dsts[h]),
+                    "distinct_dst_ports": len(self.host_ports.get(h, ())),
+                }
+                for h, c in _top(self.hosts, top_n)
+            ],
+            "outbound_top_flows": [
+                {"src": s, "dst": d, "dport": dp, "proto": p, "connections": c}
+                for (s, d, dp, p), c in _top(self.host_flows, top_n)
             ],
         }

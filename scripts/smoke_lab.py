@@ -68,7 +68,9 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "child_tags": [child.tag for child in root],
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
-        "header filename ends with newest id": bool(newest_id) and body.filename.endswith(newest_id),
+        # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.
+        "header filename matches newest id": bool(newest_id)
+        and body.filename.endswith("-" + newest_id.removeprefix("config-")),
     }
 
 

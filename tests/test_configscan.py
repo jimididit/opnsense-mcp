@@ -40,6 +40,7 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward"]
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
     assert (cov["port_forwards"], cov["one_to_one_nat_rules"]) == (0, 0)
+    assert cov["wan_interfaces_assumed"] == ["wan"]
     assert cov["outbound_nat"] == {"mode": "unset", "rules": 0}
     first, second = logging_only(out)
     assert (first["severity"], first["rule"]["uuid"], first["rule"]["source"]) == ("medium", "u2", "192.168.91.1")

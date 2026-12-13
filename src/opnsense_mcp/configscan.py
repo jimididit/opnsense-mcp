@@ -352,7 +352,7 @@ def check_port_forward(forwards: list[PortForward]) -> list[Finding]:
         source = _address_kind(pf.source, pf.source_not)
         if source == "any" and pf.rule_link == "auto":
             severity, text = "high", ("Port forward on the WAN from any source with an automatic pass rule: it "
-                                      "opens the port without a filter rule in the rules list.")
+                                      "opens the port without a separate filter rule in the config.")
         elif source == "any":
             severity, text = "medium", ("Port forward on the WAN from any source: the matching filter rule is "
                                         "separate, check it.")
@@ -428,6 +428,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "rules_analysed": len(rules),
             "mvc_rules": len(new_rules),
             "legacy_rules": len(old_rules),
+            "wan_interfaces_assumed": ["wan"],
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
                              "rules": len(root.findall("nat/outbound/rule"))},

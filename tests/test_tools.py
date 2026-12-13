@@ -688,7 +688,7 @@ def test_every_tool_is_declared_read_only_and_schemas_show_limits():
             return await client.list_tools()
 
     tools = {t.name: t for t in asyncio.run(fetch())}
-    assert len(tools) == 13
+    assert len(tools) == 14
     for tool in tools.values():
         a = tool.annotations
         assert a is not None and a.readOnlyHint is True and a.destructiveHint is False, tool.name
@@ -697,3 +697,49 @@ def test_every_tool_is_declared_read_only_and_schemas_show_limits():
     assert (limit["minimum"], limit["maximum"]) == (1, 500)
     props = tools["opn_log_summary"].inputSchema["properties"]
     assert props["max_rows"]["maximum"] == 50_000 and props["top_n"]["maximum"] == 25
+
+
+def _config_router(xml, listing=None, **kw):
+    newest = "config-1797147686.1966.xml"
+    headers = {"content-type": "application/octet-stream",
+               "content-disposition": f"attachment; filename=config-fw.lan-{newest.removeprefix('config-')}"}
+
+    def handler(request):
+        if request.url.path.endswith("backups/this"):
+            return httpx.Response(200, json=listing if listing is not None else {"items": [_revision(1, id=newest)]})
+        assert request.url.path == "/api/core/backup/download/this"
+        return httpx.Response(200, content=xml.encode(), headers=kw.get("headers", headers))
+
+    return handler
+
+
+def test_config_review_end_to_end_returns_findings_not_config(use_api):
+    from test_configscan import config, rule
+
+    use_api(_config_router(config(rule("u2", seq="111", descr="TEMP mcp nolog test"))))
+    out = server.opn_config_review()
+    assert out["source"] == {"newest_saved_revision_id": "config-1797147686.1966.xml",
+                             "download_is_newest_saved_revision": True}
+    assert out["findings"][0]["severity"] == "medium" and out["coverage"]["rules_analysed"] == 1
+    assert "TOPSECRET" not in str(out) and "<" not in str(out)
+
+
+def test_config_review_flags_a_download_that_is_not_the_newest_revision(use_api):
+    from test_configscan import config
+
+    use_api(_config_router(config(""), listing={"items": [_revision(1, id="config-1999999999.1.xml")]}))
+    assert server.opn_config_review()["source"]["download_is_newest_saved_revision"] is False
+
+
+def test_config_review_errors_are_clean(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_config_review()
+    use_api(_config_router("<opnsense><a>TOPSECRET</opnsense>"))
+    with pytest.raises(ac.ApiError, match="could not be parsed") as exc:
+        server.opn_config_review()
+    assert "TOPSECRET" not in str(exc.value)
+    use_api(_config_router("<?xml version='1.0'?><opnsense/>"))
+    for bad in (0, 201, True, "5"):
+        with pytest.raises(ValueError):
+            server.opn_config_review(max_findings=bad)

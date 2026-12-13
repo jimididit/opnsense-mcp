@@ -62,6 +62,9 @@ def _shape(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"type": type(data).__name__}
     out: dict[str, Any] = {"top_level_keys": sorted(data), "top_level value types": _types(data)}
+    ints = {k: v for k, v in data.items() if isinstance(v, int) and not isinstance(v, bool)}
+    if ints:
+        out["top_level integer values"] = ints
     for key, value in data.items():
         if isinstance(value, dict):
             out[f"{key}.keys"] = sorted(value)

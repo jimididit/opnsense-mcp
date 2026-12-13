@@ -55,7 +55,7 @@ class Endpoint:
 # Paths marked "unverified" have not been smoke-tested against the lab VM yet.
 ENDPOINTS: dict[str, Endpoint] = {
     "firmware_status": Endpoint("core/firmware/status"),
-    "service_search": Endpoint("core/service/search"),  # unverified
+    "service_search": Endpoint("core/service/search"),
 }
 
 

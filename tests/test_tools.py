@@ -1,0 +1,65 @@
+import httpx
+import pytest
+
+from opnsense_mcp import api_client as ac
+from opnsense_mcp import server
+from opnsense_mcp.config import Config
+
+CFG = Config(url="https://x/api", api_key="K", api_secret="S")
+
+
+@pytest.fixture
+def use_api(monkeypatch):
+    def install(handler):
+        monkeypatch.setattr(server, "_api", ac.OPNsenseAPI(CFG, transport=httpx.MockTransport(handler)))
+
+    return install
+
+
+def test_system_status_reads_product_version(use_api):
+    use_api(lambda r: httpx.Response(200, json={
+        "product": {"product_version": "26.7.11p1"}, "status": "none", "status_msg": "m"}))
+    assert server.opn_system_status() == {"version": "26.7.11p1", "status": "none", "status_msg": "m"}
+
+
+def test_system_status_rejects_non_object(use_api):
+    use_api(lambda r: httpx.Response(200, json=["x"]))
+    with pytest.raises(ac.ApiError):
+        server.opn_system_status()
+
+
+def test_services_ok(use_api):
+    seen = []
+
+    def handler(r):
+        seen.append((r.method, r.url.path))
+        return httpx.Response(200, json={"total": 2, "rowCount": 2, "current": 1, "rows": [
+            {"id": "unbound", "name": "unbound", "description": "Unbound DNS", "running": 1, "locked": 0},
+            {"id": "ntpd", "name": "ntpd", "description": "Network Time Daemon", "running": "0", "locked": "1"},
+        ]})
+
+    use_api(handler)
+    out = server.opn_services()
+    assert seen == [("GET", "/api/core/service/search")]
+    assert out["total"] == 2
+    assert out["services"][0] == {"name": "unbound", "description": "Unbound DNS", "id": "unbound",
+                                  "running": True, "locked": False}
+    assert out["services"][1]["running"] is False and out["services"][1]["locked"] is True
+
+
+def test_services_403(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_services()
+
+
+def test_services_bad_shape(use_api):
+    use_api(lambda r: httpx.Response(200, json={"rows": "nope"}))
+    with pytest.raises(ac.ApiError):
+        server.opn_services()
+
+
+def test_service_control_endpoints_blocked():
+    for p in ["core/service/start/unbound", "core/service/stop/unbound", "core/service/restart/unbound"]:
+        with pytest.raises(ac.BlockedEndpoint):
+            ac.check_path(p)

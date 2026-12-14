@@ -57,6 +57,30 @@ def test_migration_flush_is_blocked(path):
         ac.check_path(path)
 
 
+@pytest.mark.parametrize("path", [
+    "ids/service/start", "ids/service/stop", "ids/service/restart", "ids/service/reconfigure",
+    "ids/service/reload_rules", "ids/service/update_rules", "ids/service/dropAlertLog", "ids/service/drop_alert_log",
+    "ids/service/Stop", "ids/settings/set", "ids/settings/setRule", "ids/settings/set_rule", "ids/settings/toggle_rule",
+    "ids/settings/addUserRule", "ids/settings/delPolicy", "ids/settings/toggleRuleset", "ids/settings/set_ruleset",
+])
+def test_ids_write_actions_are_blocked(path):
+    with pytest.raises(ac.BlockedEndpoint):
+        ac.check_path(path)
+
+
+@pytest.mark.parametrize("path", [
+    "ids/service/status", "ids/service/query_alerts", "ids/service/get_alert_info", "ids/settings/get",
+    "ids/settings/list_rulesets", "ids/settings/search_installed_rules", "ids/settings/get_rule_info",
+])
+def test_ids_read_actions_pass_the_blocklist(path):
+    assert ac.check_path(path) == path
+
+
+def test_ids_endpoints_are_registered_read_only():
+    for name in ("ids_status", "ids_settings", "ids_alerts", "ids_alert_info"):
+        assert ac.ENDPOINTS[name].write is False and ac.ENDPOINTS[name].path.startswith("ids/")
+
+
 def test_backup_read_endpoints_pass_the_blocklist():
     assert ac.check_path("core/backup/backups/this") == "core/backup/backups/this"
     assert ac.check_path("core/backup/providers") == "core/backup/providers"

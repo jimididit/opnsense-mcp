@@ -35,6 +35,11 @@ BLOCKED_PATTERNS = [
     re.compile(r"^(auth|core/user)/"),
     re.compile(r"^diagnostics/log/[^/]+/[^/]+/clear"),  # never wipe logs (evidence)
     re.compile(r"^firewall/migration/flush", re.IGNORECASE),  # deletes all legacy rules / legacy outbound NAT
+    # Suricata: the one privilege "Services: Intrusion Detection" also allows these, so they are blocked here.
+    # Controller actions are camelCase (dropAlertLog); the doc names use underscores: match both.
+    re.compile(r"^ids/service/(start|stop|restart|reconfigure|reload_?rules|update_?rules|drop_?alert_?log)",
+               re.IGNORECASE),
+    re.compile(r"^ids/settings/(set|add|del|toggle)", re.IGNORECASE),
 ]
 
 
@@ -78,6 +83,11 @@ ENDPOINTS: dict[str, Endpoint] = {
     "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
     "interfaces_info": Endpoint("interfaces/overview/interfaces_info"),
     "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
+    # Suricata reads, unverified until smoke-tested. query_alerts is a POST search, not a write.
+    "ids_status": Endpoint("ids/service/status"),  # unverified
+    "ids_settings": Endpoint("ids/settings/get"),  # unverified
+    "ids_alerts": Endpoint("ids/service/query_alerts", method="POST"),  # unverified
+    "ids_alert_info": Endpoint("ids/service/get_alert_info"),  # unverified
     "backup_providers": Endpoint("core/backup/providers"),  # probe only: no tool uses it
     "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
     # The newest saved config.xml (raw XML). Read only through call_raw and parsed in memory; never returned.

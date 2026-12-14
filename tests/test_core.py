@@ -77,7 +77,7 @@ def test_ids_read_actions_pass_the_blocklist(path):
 
 
 def test_ids_endpoints_are_registered_read_only():
-    for name in ("ids_status", "ids_settings", "ids_alerts", "ids_alert_info"):
+    for name in ("ids_status", "ids_alerts"):
         assert ac.ENDPOINTS[name].write is False and ac.ENDPOINTS[name].path.startswith("ids/")
 
 

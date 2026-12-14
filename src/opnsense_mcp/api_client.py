@@ -83,11 +83,9 @@ ENDPOINTS: dict[str, Endpoint] = {
     "pf_states": Endpoint("diagnostics/firewall/query_states", method="POST"),  # POST search, not a write
     "interfaces_info": Endpoint("interfaces/overview/interfaces_info"),
     "log_filter": Endpoint("diagnostics/log/core/filter", method="POST"),  # POST search, not a write
-    # Suricata reads, unverified until smoke-tested. query_alerts is a POST search, not a write.
-    "ids_status": Endpoint("ids/service/status"),  # unverified
-    "ids_settings": Endpoint("ids/settings/get"),  # unverified
-    "ids_alerts": Endpoint("ids/service/query_alerts", method="POST"),  # unverified
-    "ids_alert_info": Endpoint("ids/service/get_alert_info"),  # unverified
+    # Suricata reads. query_alerts is a POST search, not a write. (get_alert_info needs an id suffix: 404 without.)
+    "ids_status": Endpoint("ids/service/status"),  # lab-verified 2026-12-13
+    "ids_alerts": Endpoint("ids/service/query_alerts", method="POST"),  # lab-verified 2026-12-13
     "backup_providers": Endpoint("core/backup/providers"),  # probe only: no tool uses it
     "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
     # The newest saved config.xml (raw XML). Read only through call_raw and parsed in memory; never returned.

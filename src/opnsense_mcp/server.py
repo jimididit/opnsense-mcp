@@ -535,7 +535,7 @@ def opn_config_review(
     of firewall rules (interfaces, direction, protocol, source, destination, ports, negation flags, a cleaned
     description) and the revision's time, user and description. Each finding has a check name, a severity
     (high, medium, low, info), a fixed text and the rule it concerns. READ `coverage` BEFORE TRUSTING A CLEAN
-    RESULT: it lists what was not analysed (outbound and 1:1 NAT rules, automatic rules, non-rule
+    RESULT: it lists what was not analysed (outbound and 1:1 NAT rules, automatic rules, other
     settings) and
     how many rules of each kind were read: `mvc_rules` (new rules page) and `legacy_rules` (old-style rules;
     that parser is built from OPNsense's source and not yet confirmed on real data). `source` says which saved
@@ -553,6 +553,10 @@ def opn_config_review(
     Management: web GUI and SSH settings (protocol, listen interfaces, SSH password and root login; nothing
     else under system is read) and pass rules to the firewall itself on any protocol and port, rated by whether
     the GUI or SSH listens on that interface. Outbound NAT rules and 1:1 NAT are only counted.
+    Logging and exposed services (findings concern `settings`): whether default-block packets are logged, how
+    many remote syslog destinations are enabled (host names and certificates are never read), whether the
+    anti-lockout rule and the SSH lockout are disabled, and which DNS resolvers (Unbound, Dnsmasq) answer on
+    which interfaces. UPnP and SNMP are only detected (`coverage.other_services`), never analysed.
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

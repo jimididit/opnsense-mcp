@@ -39,7 +39,9 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
                                  "wan_block_private", "wide_open_pass", "firewall_services_open", "ssh_settings",
-                                 "webgui_settings"]
+                                 "webgui_settings", "default_block_logging", "remote_logging", "lockout_protection",
+                                 "dns_listen"]
+    assert cov["other_services"] == {"upnp": "not present", "snmp": "not present"}
     assert cov["management_settings_found"] is False
     assert cov["wan_interface_found"] is False
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
@@ -92,7 +94,7 @@ def test_legacy_flags_follow_the_php_truthiness():
         + legacy(extra="<log/>", descr="empty log element")  # empty: logging off, finding
         + legacy(type_="block", descr="block")
     ))
-    assert {f["rule"]["description"] for f in configscan.review(xml)["findings"]} == {
+    assert {f["rule"]["description"] for f in configscan.review(xml)["findings"] if "rule" in f} == {
         "log zero", "disabled zero", "empty log element"}
 
 
@@ -115,7 +117,7 @@ def test_legacy_rule_with_missing_sections_defaults_to_any():
 def test_max_findings_caps_the_list_but_not_the_counts():
     xml = config("".join(rule(f"u{i}", seq=str(i)) for i in range(5)))
     out = configscan.review(xml, max_findings=2)
-    assert out["finding_counts"] == {"medium": 10} and out["findings_returned"] == 2 and len(out["findings"]) == 2
+    assert out["finding_counts"] == {"medium": 10, "info": 1} and out["findings_returned"] == 2 and len(out["findings"]) == 2
 
 
 @pytest.mark.parametrize("xml", [
@@ -431,3 +433,68 @@ def test_firewall_services_open_follows_where_the_gui_and_ssh_listen():
              for f in bound["findings"] if f["check"] == "firewall_services_open"}
     assert found["vlan_all"] == ("low", False) and "neither the web GUI nor SSH" in next(
         f["text"] for f in bound["findings"] if f["rule"]["uuid"] == "vlan_all" and f["check"] == "firewall_services_open")
+
+
+def settings_findings(out, check):
+    return sorted((f["severity"], f["text"][:45]) for f in out["findings"] if f["check"] == check)
+
+
+def test_default_block_logging_off_is_medium_and_default_is_silent():
+    default = configscan.review(config(""))
+    assert settings_findings(default, "default_block_logging") == []
+    assert default["coverage"]["system_settings"]["default_block_logged"] is True
+    off = configscan.review(config("", extra="<syslog><nologdefaultblock>1</nologdefaultblock></syslog>"))
+    assert [s for s, _ in settings_findings(off, "default_block_logging")] == ["medium"]
+    assert off["coverage"]["system_settings"]["default_block_logged"] is False
+
+
+def test_remote_syslog_counts_enabled_destinations_and_never_reads_the_host():
+    none = configscan.review(config(""))
+    assert settings_findings(none, "remote_logging")[0][0] == "info" and "No remote syslog" in none["findings"][0]["text"] \
+        or any("No remote syslog" in f["text"] for f in none["findings"])
+    dest = ("<OPNsense><Syslog><destinations><destination><enabled>1</enabled><transport>udp4</transport>"
+            "<hostname>TOPSECRET-HOST</hostname><certificate>TOPSECRET-CERT</certificate></destination>"
+            "<destination><enabled>0</enabled><transport>tls4</transport></destination>"
+            "</destinations></Syslog></OPNsense>")
+    out = configscan.review(config("", extra=dest))
+    found = [f for f in out["findings"] if f["check"] == "remote_logging"]
+    assert len(found) == 1 and "1 remote syslog destination(s) enabled" in found[0]["text"]
+    assert "unencrypted" in found[0]["text"] and "TOPSECRET" not in str(out)
+    assert out["coverage"]["system_settings"]["remote_syslog_destinations"] == 1
+
+
+def test_lockout_protection_flags_anti_lockout_and_ssh_lockout_only_when_ssh_runs():
+    anti = configscan.review(config("", extra=mgmt(web="<noantilockout>1</noantilockout>")))
+    assert [s for s, _ in settings_findings(anti, "lockout_protection")] == ["low"]
+    ssh_off = configscan.review(config("", extra="<system><no_sshlockout>1</no_sshlockout></system>"))
+    assert settings_findings(ssh_off, "lockout_protection") == []
+    ssh_on = configscan.review(config("", extra="<system><no_sshlockout>1</no_sshlockout><ssh><enabled>enabled"
+                                                "</enabled></ssh></system>"))
+    assert [s for s, _ in settings_findings(ssh_on, "lockout_protection")] == ["low"]
+    assert ssh_on["coverage"]["system_settings"]["ssh_lockout_disabled"] is True
+
+
+def test_dns_listen_reports_each_resolver_separately():
+    resolvers = ("<OPNsense><unboundplus><general><enabled>1</enabled><port>53</port>"
+                 "<active_interface>lan,wan</active_interface></general></unboundplus></OPNsense>"
+                 "<dnsmasq><enable>1</enable><port>0</port><interface>lan</interface></dnsmasq>")
+    out = configscan.review(config("", extra=resolvers))
+    found = {f["text"].split()[0]: f["severity"] for f in out["findings"] if f["check"] == "dns_listen"}
+    assert found == {"unbound": "medium", "dnsmasq": "info"}
+    res = out["coverage"]["system_settings"]["resolvers"]
+    assert [(r["name"], r["serves_dns"], r["interfaces"]) for r in res] == [
+        ("unbound", True, ["lan", "wan"]), ("dnsmasq", False, ["lan"])]
+
+
+def test_dns_on_all_interfaces_is_info_and_a_disabled_resolver_is_silent():
+    on_all = ("<OPNsense><unboundplus><general><enabled>1</enabled><port>53</port><active_interface/></general>"
+              "</unboundplus></OPNsense><dnsmasq><enable>0</enable><port>53053</port></dnsmasq>")
+    out = configscan.review(config("", extra=on_all))
+    found = [(f["severity"], f["text"].split()[0]) for f in out["findings"] if f["check"] == "dns_listen"]
+    assert found == [("info", "unbound")]
+
+
+def test_upnp_and_snmp_are_reported_as_not_analysed_when_present():
+    out = configscan.review(config("", extra="<OPNsense><miniupnpd><general><enabled>1</enabled></general>"
+                                             "</miniupnpd></OPNsense>"))
+    assert out["coverage"]["other_services"] == {"upnp": "present in config, not analysed", "snmp": "not present"}

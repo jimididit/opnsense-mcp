@@ -30,8 +30,11 @@ _PRIVATE_RANGES = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.
 _NOT_ANALYSED = (
     "outbound NAT rules", "1:1 NAT rules", "automatic rules", "floating rules", "IPv6 isolation",
     "rule order between new-style and legacy rules", "pass rules with specific destinations",
-    "all non-rule settings",
+    "settings other than web GUI, SSH, default-block logging, remote syslog, lockout protection and DNS listen "
+    "interfaces (users, certificates, VPN, DHCP, NTP, ...)",
 )
+_SYSLOG_DESTINATIONS = "OPNsense/Syslog/destinations/destination"
+_NOT_PRESENT_PROBES = ("upnp", "snmp")
 _LEGACY_WARNING = (
     "Legacy-style filter rules were read with a parser built from OPNsense's own source and not yet confirmed "
     "on real data: check that `legacy_rules` matches the number of rules you expect."
@@ -193,6 +196,46 @@ class ManagementSettings:
 
 
 @dataclass(frozen=True)
+class Resolver:
+    """A DNS resolver (Unbound or Dnsmasq). An empty interface list means all interfaces."""
+
+    name: str
+    enabled: bool
+    serves_dns: bool
+    port: str
+    interfaces: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SystemSettings:
+    """Logging, lockout and DNS settings. Layout confirmed on the lab by toggling each setting: the root `syslog`
+    element holds `nologdefaultblock` only when default-block logging is off; `system/webgui/noantilockout` and
+    `system/no_sshlockout` exist only when ticked; remote syslog destinations are `OPNsense/Syslog/destinations/
+    destination` entries (host name and certificate are never read)."""
+
+    default_block_logged: bool
+    anti_lockout_disabled: bool
+    ssh_lockout_disabled: bool
+    syslog_transports: tuple[str, ...]
+    resolvers: tuple[Resolver, ...]
+    sequence: str = "0"
+    origin: str = "settings"
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "default_block_logged": self.default_block_logged,
+            "anti_lockout_disabled": self.anti_lockout_disabled,
+            "ssh_lockout_disabled": self.ssh_lockout_disabled,
+            "remote_syslog_destinations": len(self.syslog_transports),
+            "resolvers": [
+                {"name": r.name, "enabled": r.enabled, "serves_dns": r.serves_dns, "port": r.port or "default",
+                 "interfaces": list(r.interfaces) or ["all"]}
+                for r in self.resolvers
+            ],
+        }
+
+
+@dataclass(frozen=True)
 class Alias:
     """A network or host alias, read for its name, type and address list only. Other alias types (URL tables,
     GeoIP, ports, ...) are recorded by name and type but their content is never read."""
@@ -207,11 +250,12 @@ class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward | WanInterface | ManagementSettings
+    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings
     detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
-        key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management"}.get(
+        key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management",
+               SystemSettings: "settings"}.get(
             type(self.subject), "rule")
         out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
         if self.detail:
@@ -419,6 +463,97 @@ def management_settings(root: Element) -> ManagementSettings | None:
         ssh_password_login=ssh is not None and _legacy_flag(ssh, "passwordauth"),
         ssh_interfaces=_interface_list(ssh, "interfaces"),
     )
+
+
+def _resolver(root: Element, path: str, name: str, enabled_tag: str, port_tag: str, interface_tag: str,
+              default_port: str) -> Resolver | None:
+    el = root.find(path)
+    if el is None:
+        return None
+    port = _text(el, port_tag, 6)
+    enabled = _legacy_flag(el, enabled_tag)
+    return Resolver(name, enabled, enabled and (port or default_port) != "0", port,
+                    _interface_list(el, interface_tag))
+
+
+def system_settings(root: Element) -> SystemSettings:
+    syslog = root.find("syslog")
+    web = root.find("system/webgui")
+    lockout = root.find("system/no_sshlockout")
+    resolvers = [
+        r for r in (
+            _resolver(root, "OPNsense/unboundplus/general", "unbound", "enabled", "port", "active_interface", "53"),
+            _resolver(root, "dnsmasq", "dnsmasq", "enable", "port", "interface", "53"),
+        ) if r is not None
+    ]
+    return SystemSettings(
+        default_block_logged=not (syslog is not None and _legacy_flag(syslog, "nologdefaultblock")),
+        anti_lockout_disabled=web is not None and _legacy_flag(web, "noantilockout"),
+        ssh_lockout_disabled=lockout is not None and bool((lockout.text or "").strip()) and lockout.text != "0",
+        syslog_transports=tuple(
+            _text(d, "transport", 10) or "udp4"
+            for d in root.findall(_SYSLOG_DESTINATIONS) if _legacy_flag(d, "enabled")
+        ),
+        resolvers=tuple(resolvers),
+    )
+
+
+def check_default_block_logging(settings: SystemSettings) -> list[Finding]:
+    if settings.default_block_logged:
+        return []
+    return [Finding(
+        "default_block_logging", "medium",
+        "Packets dropped by the default block rules are not logged. Traffic the firewall drops without a matching "
+        "logged rule leaves no log entry, so log review cannot see it (rules with their own logging still log).",
+        settings)]
+
+
+def check_remote_logging(settings: SystemSettings) -> list[Finding]:
+    count = len(settings.syslog_transports)
+    if count == 0:
+        return [Finding(
+            "remote_logging", "info",
+            "No remote syslog destination is enabled: logs exist only on this firewall and are lost if its disk "
+            "fails or an attacker clears them.", settings)]
+    plain = [t for t in settings.syslog_transports if t.startswith(("udp", "tcp"))]
+    return [Finding(
+        "remote_logging", "info",
+        f"{count} remote syslog destination(s) enabled" + (
+            f"; {len(plain)} send logs unencrypted (UDP or TCP)." if plain else "."), settings)]
+
+
+def check_lockout_protection(settings: SystemSettings, management: ManagementSettings | None) -> list[Finding]:
+    findings = []
+    if settings.anti_lockout_disabled:
+        findings.append(Finding(
+            "lockout_protection", "low",
+            "The anti-lockout rule is disabled: nothing keeps the web GUI and SSH reachable from the LAN if a rule "
+            "blocks them, so a bad rule can lock the administrator out.", settings))
+    if settings.ssh_lockout_disabled and management is not None and management.ssh_enabled:
+        findings.append(Finding(
+            "lockout_protection", "low",
+            "The SSH brute-force lockout is disabled: repeated failed SSH logins are not blocked.", settings))
+    return findings
+
+
+def check_dns_listen(settings: SystemSettings) -> list[Finding]:
+    findings = []
+    for r in settings.resolvers:
+        if not r.enabled:
+            continue
+        if not r.serves_dns:
+            findings.append(Finding("dns_listen", "info", f"{r.name} is enabled but DNS is off (port 0).", settings))
+        elif "wan" in r.interfaces:
+            findings.append(Finding(
+                "dns_listen", "medium",
+                f"{r.name} answers DNS on the WAN (port {r.port or '53'}): an open resolver can be abused for "
+                "amplification attacks if a WAN rule lets queries in.", settings))
+        elif not r.interfaces:
+            findings.append(Finding(
+                "dns_listen", "info",
+                f"{r.name} answers DNS on all interfaces (port {r.port or '53'}). The WAN default block stops "
+                "outside queries unless a WAN pass rule allows that port.", settings))
+    return findings
 
 
 def check_ssh_settings(settings: ManagementSettings | None) -> list[Finding]:
@@ -758,11 +893,17 @@ MANAGEMENT_CHECKS = (
     ("ssh_settings", check_ssh_settings),
     ("webgui_settings", check_webgui_settings),
 )
+SETTINGS_CHECKS = (
+    ("default_block_logging", check_default_block_logging),
+    ("remote_logging", check_remote_logging),
+    ("lockout_protection", check_lockout_protection),
+    ("dns_listen", check_dns_listen),
+)
 INTERFACE_CHECKS = (
     ("wan_block_bogons", check_wan_interface_blocking),
     ("wan_block_private", check_wan_interface_blocking),
 )
-CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS + ISOLATION_CHECKS + MANAGEMENT_CHECKS
+CHECKS = RULE_CHECKS + NAT_CHECKS + INTERFACE_CHECKS + ISOLATION_CHECKS + MANAGEMENT_CHECKS + SETTINGS_CHECKS
 
 
 def _revision(root: Element) -> dict[str, str]:
@@ -789,6 +930,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     wans = wan_interfaces(root)
     known_aliases = aliases(root)
     management = management_settings(root)
+    settings = system_settings(root)
+    present = {tag.lower() for tag in (e.tag for e in root.iter()) if isinstance(tag, str)}
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
         + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)]
@@ -796,7 +939,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         + check_wide_open_pass(rules, known_aliases)
         + check_firewall_services_open(rules, management)
         + check_ssh_settings(management)
-        + check_webgui_settings(management),
+        + check_webgui_settings(management)
+        + check_default_block_logging(settings)
+        + check_remote_logging(settings)
+        + check_lockout_protection(settings, management)
+        + check_dns_listen(settings),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -817,6 +964,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
                              "rules": len(root.findall("nat/outbound/rule"))},
             "one_to_one_nat_rules": len(root.findall("nat/onetoone")),
+            "system_settings": settings.summary(),
+            "other_services": {
+                name: "present in config, not analysed" if any(name in tag for tag in present) else "not present"
+                for name in _NOT_PRESENT_PROBES
+            },
             "not_analysed": list(_NOT_ANALYSED),
             "checks_run": [name for name, _ in CHECKS],
             **({"warning": _LEGACY_WARNING} if old_rules else {}),

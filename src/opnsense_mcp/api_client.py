@@ -6,7 +6,10 @@ Rules enforced on every request:
   3. A blocklist (halt, reboot, firmware update, config restore, ...) is always refused,
      checked after path normalization.
   4. Path suffixes (UUIDs etc.) must match a single-segment allowlist regex.
-  5. Raw (non-JSON) responses exist only for endpoints registered raw=True, through call_raw(), with a
+  5. Probe endpoints (ping, traceroute: the one approved exception to "no write tools", see docs/HANDOFF.md) are
+     refused by call() and call_raw(). They run only through probe_slot(): OPNSENSE_ALLOW_PROBES, a target allowlist
+     (empty by default), a total budget, one probe in flight and a minimum spacing.
+  6. Raw (non-JSON) responses exist only for endpoints registered raw=True, through call_raw(), with a
      size cap, a content-type check and a body that never appears in repr, str or error messages.
 
 Target release: OPNsense 26.7.x (snake_case endpoints, no savepoint API).
@@ -14,8 +17,13 @@ Target release: OPNsense 26.7.x (snake_case endpoints, no savepoint API).
 
 from __future__ import annotations
 
+import ipaddress
 import posixpath
 import re
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -55,17 +63,30 @@ class BlockedEndpoint(ApiError):
     pass
 
 
+class ProbesDisabled(ApiError):
+    pass
+
+
+class ProbeRefused(ApiError):
+    """A probe was refused by the target policy or the budget. The message names the rule, never a secret."""
+
+
 @dataclass(frozen=True)
 class Endpoint:
     path: str
     method: str = "GET"
     write: bool = False
+    # Probe endpoints start an active probe from the firewall (ping, traceroute). Not a read and not a config write:
+    # their own gate (OPNSENSE_ALLOW_PROBES) and typed entry point (probe_slot), never call().
+    probe: bool = False
     # Raw endpoints return a non-JSON body (the config download). They are read-only by construction.
     raw: bool = False
     max_bytes: int = 0
     suffixes: frozenset[str] = frozenset()  # the only suffixes a raw endpoint accepts
 
     def __post_init__(self) -> None:
+        if self.probe and (self.write or self.raw):
+            raise ValueError("a probe endpoint is neither a write endpoint nor a raw endpoint")
         if self.raw and (self.method != "GET" or self.write or self.max_bytes <= 0 or not self.suffixes):
             raise ValueError("a raw endpoint must be a GET, not a write, with a size cap and fixed suffixes")
 
@@ -147,9 +168,45 @@ def _header_filename(disposition: str) -> str:
     return name if _SAFE_FILENAME_RE.fullmatch(name) else ""
 
 
+PROBE_KINDS = frozenset({"ping", "traceroute"})
+PROBE_BUDGET = 20  # probes per server process (failed ones count)
+PROBE_MIN_SPACING = 2.0  # seconds between the start of two probes
+PING_MAX_COUNT = 3
+_IP_TEXT_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}")
+# Refused even when an allowlisted network covers them: cloud metadata services.
+_PROBE_NEVER = tuple(ipaddress.ip_network(n) for n in ("169.254.169.254/32", "fd00:ec2::254/128"))
+
+
+def check_probe_target(target: str, allowed: tuple[str, ...]) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Return the target as an IP address, or raise ProbeRefused. IP literals only: a hostname would make the
+    firewall resolve it, which is a data channel. The allowlist is empty by default, so nothing passes until the
+    owner lists networks."""
+    if not isinstance(target, str) or not _IP_TEXT_RE.fullmatch(target):
+        raise ProbeRefused("target must be an IP address (no hostnames, no scope ids)")
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(target)
+    except ValueError:
+        raise ProbeRefused("target must be an IP address (no hostnames, no scope ids)") from None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip == ipaddress.IPv4Address("255.255.255.255"):
+        raise ProbeRefused("target is a loopback, multicast, unspecified or broadcast address")
+    networks = [ipaddress.ip_network(n) for n in allowed]
+    if any(ip.version == net.version and ip in net for net in _PROBE_NEVER):
+        raise ProbeRefused("target is a cloud metadata address")
+    if not any(ip.version == net.version and ip in net for net in networks):
+        raise ProbeRefused("target is not in OPNSENSE_PROBE_ALLOW (the list is empty by default)")
+    return ip
+
+
 class OPNsenseAPI:
     def __init__(self, config: Config, transport: httpx.BaseTransport | None = None) -> None:
         self._allow_writes = config.allow_writes
+        self._allow_probes = config.allow_probes
+        self._probe_allow = config.probe_allow
+        self._probe_lock = threading.Lock()  # held for the whole probe: one in flight
+        self._probes_used = 0
+        self._last_probe = float("-inf")
         self._client = httpx.Client(
             base_url=config.url + "/",
             auth=(config.api_key, config.api_secret),
@@ -171,6 +228,8 @@ class OPNsenseAPI:
         ep = ENDPOINTS.get(name)
         if ep is None:
             raise BlockedEndpoint(f"unknown endpoint name: {name}")
+        if ep.probe:
+            raise BlockedEndpoint(f"endpoint {name} is a probe endpoint: it runs only through probe_slot")
         if ep.raw:
             raise BlockedEndpoint(f"endpoint {name} returns a raw body: use call_raw")
         if ep.write and not self._allow_writes:
@@ -194,12 +253,43 @@ class OPNsenseAPI:
         except ValueError:
             raise ApiError("response was not JSON") from None
 
+    @contextmanager
+    def probe_slot(
+        self, kind: str, target: str, count: int = 1
+    ) -> Iterator[tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]]:
+        """Authorize one active probe and hold the single in-flight slot until the block ends. Checks, in order: the
+        probe gate, the kind and count, the target policy, one-in-flight, the spacing and the total budget. The probe
+        runs inside the block; a failed probe still counts against the budget once authorized."""
+        if not self._allow_probes:
+            raise ProbesDisabled("probes are disabled (OPNSENSE_ALLOW_PROBES is not true)")
+        if kind not in PROBE_KINDS:
+            raise ProbeRefused("unknown probe kind")
+        limit = PING_MAX_COUNT if kind == "ping" else 1
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= limit:
+            raise ProbeRefused(f"count for {kind} must be 1 to {limit}")
+        ip = check_probe_target(target, self._probe_allow)
+        if not self._probe_lock.acquire(blocking=False):
+            raise ProbeRefused("another probe is still running")
+        try:
+            now = time.monotonic()
+            if now - self._last_probe < PROBE_MIN_SPACING:
+                raise ProbeRefused("probes must be at least a few seconds apart: wait and retry")
+            if self._probes_used >= PROBE_BUDGET:
+                raise ProbeRefused(f"probe budget of {PROBE_BUDGET} for this server run is used up")
+            self._probes_used += 1
+            self._last_probe = now
+            yield ip, count
+        finally:
+            self._probe_lock.release()
+
     def call_raw(self, name: str, suffix: str) -> RawBody:
         """Fetch a registered raw endpoint (GET only). Same registry, suffix and blocklist checks as call();
         the body is read in a stream and refused past the endpoint's size cap."""
         ep = ENDPOINTS.get(name)
         if ep is None:
             raise BlockedEndpoint(f"unknown endpoint name: {name}")
+        if ep.probe:
+            raise BlockedEndpoint(f"endpoint {name} is a probe endpoint: it runs only through probe_slot")
         if not ep.raw:
             raise BlockedEndpoint(f"endpoint {name} is not a raw endpoint: use call")
         if ep.write and not self._allow_writes:  # cannot happen for a raw endpoint; kept so every path has the gate

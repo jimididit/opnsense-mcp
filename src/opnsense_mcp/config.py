@@ -6,6 +6,7 @@ or in error messages.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -47,6 +48,33 @@ class Config:
     verify: bool | str = True  # True, False, or path to a CA bundle
     allow_writes: bool = False
     allow_sensitive: bool = False
+    # Active probes (ping, traceroute). Off by default; a separate gate from allow_writes.
+    allow_probes: bool = False
+    # CIDRs a probe may target. Empty means nothing may be probed.
+    probe_allow: tuple[str, ...] = ()
+
+
+# Widest network a probe allowlist may contain: a typo such as 0.0.0.0/0 must not open every target.
+_PROBE_MIN_PREFIX = {4: 16, 6: 48}
+
+
+def parse_probe_allow(raw: str) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=True)
+        except ValueError:
+            raise ConfigError("OPNSENSE_PROBE_ALLOW holds an entry that is not a valid CIDR network") from None
+        if net.prefixlen < _PROBE_MIN_PREFIX[net.version]:
+            raise ConfigError(
+                f"OPNSENSE_PROBE_ALLOW entries must be /{_PROBE_MIN_PREFIX[4]} or narrower (IPv4) "
+                f"and /{_PROBE_MIN_PREFIX[6]} or narrower (IPv6)"
+            )
+        out.append(str(net))
+    return tuple(out)
 
 
 def load_config(
@@ -83,4 +111,6 @@ def load_config(
         verify=verify,
         allow_writes=_truthy(env.get("OPNSENSE_ALLOW_WRITES"), False),
         allow_sensitive=_truthy(env.get("OPNSENSE_ALLOW_SENSITIVE"), False),
+        allow_probes=_truthy(env.get("OPNSENSE_ALLOW_PROBES"), False),
+        probe_allow=parse_probe_allow(env.get("OPNSENSE_PROBE_ALLOW", "")),
     )

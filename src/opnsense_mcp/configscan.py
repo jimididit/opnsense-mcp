@@ -8,6 +8,8 @@ and 1:1 NAT entries, and a few revision fields. Every check is a small function 
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -525,6 +527,18 @@ def _set(el: Element, tag: str) -> bool:
     return bool((el.findtext(tag) or "").strip())
 
 
+def _keys_set(user: Element) -> bool:
+    """True when authorizedkeys holds a key. OPNsense stores the field base64 encoded: it counts as set only when
+    the decoded text has content (text that is not valid base64 counts as set). The value is never returned."""
+    raw = (user.findtext("authorizedkeys") or "").strip()
+    if not raw:
+        return False
+    try:
+        return bool(base64.b64decode(raw, validate=True).strip())
+    except (ValueError, binascii.Error):
+        return True
+
+
 def user_accounts(root: Element) -> tuple[list[UserAccount], int, int]:
     """Local users, plus the number of groups and of groups restricted by source networks."""
     groups = root.findall("system/group")
@@ -543,7 +557,7 @@ def user_accounts(root: Element) -> tuple[list[UserAccount], int, int]:
             scope=_text(user, "scope", 10),
             administrator=uid in admin_uids or "page-all" in (user.findtext("priv") or "").split(","),
             otp_set=_set(user, "otp_seed"),
-            ssh_keys_set=_set(user, "authorizedkeys"),
+            ssh_keys_set=_keys_set(user),
             api_keys=len(apikeys) if apikeys is not None else 0,
             sequence=uid or "0",
         ))

@@ -533,3 +533,15 @@ def test_user_accounts_report_flags_only_and_never_secrets():
     assert (acc["users"], acc["enabled_users"], acc["administrators"], acc["groups"]) == (4, 3, 2, 2)
     assert acc["groups_with_source_networks"] == 1 and acc["api_keys_counted"] == 1
     assert "TOPSECRET" not in str(out) and "example.com" not in str(out)
+
+
+def test_authorized_keys_are_decoded_and_whitespace_only_values_do_not_count():
+    def keys(value):
+        xml = config("").replace("</system>", f"<user><uid>5</uid><name>u</name><authorizedkeys>{value}</authorizedkeys>"
+                                              "<priv>page-all</priv></user></system>", 1)
+        return [f for f in configscan.review(xml)["findings"] if f["check"] == "user_ssh_keys"]
+
+    assert len(keys("c3NoLWVkMjU1MTkgS0VZ")) == 1  # base64 of a key line
+    assert keys("Cg==") == []  # base64 of a newline only
+    assert keys("") == []
+    assert len(keys("not base64!")) == 1  # undecodable: counted as set, never guessed away

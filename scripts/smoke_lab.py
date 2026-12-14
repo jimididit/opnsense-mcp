@@ -146,6 +146,45 @@ def _plain_children(el: Any, hide: frozenset[str] = frozenset()) -> dict[str, An
     return item
 
 
+def _priv_summary(text: str) -> dict[str, Any]:
+    entries = [x for x in text.split(",") if x]
+    return {"page_all": "page-all" in entries, "entries": len(entries)}
+
+
+def _users_shapes(root: Any) -> dict[str, Any]:
+    """Local users and groups for the user-account check. Plain fields print their value; secrets (password, OTP
+    seed, SSH keys, API key items) print only set or empty, or a count. Privilege lists print only whether they
+    contain page-all and how many entries they have. Lab diagnostic only."""
+    plain_user = {"uid", "name", "disabled", "scope", "expires", "shell", "language"}
+    plain_group = {"gid", "name", "scope", "member", "source_networks"}
+    users = []
+    for user in root.findall("system/user"):
+        item: dict[str, Any] = {"tags": [c.tag for c in user]}
+        for child in user:
+            text = (child.text or "").strip()
+            if child.tag in plain_user:
+                item[child.tag] = text[:40]
+            elif child.tag == "apikeys":
+                items = list(child)
+                item["apikeys"] = {"items": len(items), "item_tags": sorted({c.tag for i in items for c in i})}
+            elif child.tag == "priv":
+                item["priv"] = _priv_summary(text)
+            elif child.tag in {"password", "otp_seed", "authorizedkeys", "pwd_changed_at"}:
+                item[child.tag] = "(set)" if text else "(empty)"
+        users.append(item)
+    groups = []
+    for group in root.findall("system/group"):
+        item = {"tags": [c.tag for c in group]}
+        for child in group:
+            text = (child.text or "").strip()
+            if child.tag in plain_group:
+                item[child.tag] = text[:60]
+            elif child.tag == "priv":
+                item["priv"] = _priv_summary(text)
+        groups.append(item)
+    return {"users": users, "groups": groups}
+
+
 def _tag_paths(el: Any, prefix: str) -> Any:
     for child in el:
         path = f"{prefix}/{child.tag}"
@@ -221,6 +260,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "aliases": _alias_shapes(root),
         "management": _management_shapes(root),
         "services": _services_shapes(root),
+        "accounts": _users_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

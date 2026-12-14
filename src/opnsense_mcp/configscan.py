@@ -282,7 +282,9 @@ class IdsSettings:
         return {"enabled": self.enabled, "mode": "IDS only (detects, never blocks)" if self.mode == "pcap"
                 else f"inline ({self.mode or 'unset'}): can block", "interfaces": list(self.interfaces),
                 "home_networks_set": self.homenet_set, "rulesets": self.rulesets,
-                "rulesets_enabled": self.rulesets_enabled, "user_rules_enabled": self.user_rules_enabled}
+                "rulesets_enabled": self.rulesets_enabled, "user_rules_enabled": self.user_rules_enabled,
+                "ruleset_note": "Rule sets are counted from the config. An entry for a rule set that no longer "
+                                "exists upstream stays in the config, so the GUI can list fewer."}
 
 
 @dataclass(frozen=True)

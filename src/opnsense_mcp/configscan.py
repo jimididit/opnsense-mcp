@@ -236,6 +236,29 @@ class SystemSettings:
 
 
 @dataclass(frozen=True)
+class UserAccount:
+    """A local user, read as flags only. Layout confirmed on the lab (users with and without OTP seed and
+    authorized keys): `system/user` entries with uid, name, disabled, scope, otp_seed, authorizedkeys, apikeys, priv;
+    `system/group` entries with member (comma-separated uids) and priv. Passwords, hashes, OTP seeds, keys, e-mail,
+    descriptions and comments are never copied: only whether the seed and keys are set, and a count of key entries."""
+
+    name: str
+    uid: str
+    enabled: bool
+    scope: str
+    administrator: bool
+    otp_set: bool
+    ssh_keys_set: bool
+    api_keys: int
+    sequence: str = "0"
+    origin: str = "user"
+
+    def summary(self) -> dict[str, Any]:
+        return {"name": self.name, "enabled": self.enabled, "scope": self.scope, "administrator": self.administrator,
+                "otp_seed_set": self.otp_set, "ssh_keys_set": self.ssh_keys_set, "api_keys": self.api_keys}
+
+
+@dataclass(frozen=True)
 class Alias:
     """A network or host alias, read for its name, type and address list only. Other alias types (URL tables,
     GeoIP, ports, ...) are recorded by name and type but their content is never read."""
@@ -250,12 +273,12 @@ class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings
+    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings | UserAccount
     detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
         key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management",
-               SystemSettings: "settings"}.get(
+               SystemSettings: "settings", UserAccount: "user"}.get(
             type(self.subject), "rule")
         out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
         if self.detail:
@@ -496,6 +519,54 @@ def system_settings(root: Element) -> SystemSettings:
         ),
         resolvers=tuple(resolvers),
     )
+
+
+def _set(el: Element, tag: str) -> bool:
+    return bool((el.findtext(tag) or "").strip())
+
+
+def user_accounts(root: Element) -> tuple[list[UserAccount], int, int]:
+    """Local users, plus the number of groups and of groups restricted by source networks."""
+    groups = root.findall("system/group")
+    admin_uids: set[str] = set()
+    for group in groups:
+        if "page-all" in (group.findtext("priv") or "").split(","):
+            admin_uids.update(m.strip() for m in (group.findtext("member") or "").split(",") if m.strip())
+    users = []
+    for user in root.findall("system/user"):
+        uid = _text(user, "uid", 10)
+        apikeys = user.find("apikeys")
+        users.append(UserAccount(
+            name=_text(user, "name", 40) or "?",
+            uid=uid,
+            enabled=not _legacy_flag(user, "disabled"),
+            scope=_text(user, "scope", 10),
+            administrator=uid in admin_uids or "page-all" in (user.findtext("priv") or "").split(","),
+            otp_set=_set(user, "otp_seed"),
+            ssh_keys_set=_set(user, "authorizedkeys"),
+            api_keys=len(apikeys) if apikeys is not None else 0,
+            sequence=uid or "0",
+        ))
+    restricted = sum(1 for g in groups if _set(g, "source_networks"))
+    return users, len(groups), restricted
+
+
+def check_user_accounts(users: list[UserAccount]) -> list[Finding]:
+    findings = []
+    for u in users:
+        if not u.enabled:
+            continue
+        if u.administrator and not u.otp_set:
+            findings.append(Finding(
+                "admin_without_second_factor", "low",
+                f"Administrator '{u.name}' (full access) has no OTP seed, so a password alone opens the account.", u))
+        if u.api_keys:
+            findings.append(Finding(
+                "user_api_keys", "info",
+                f"User '{u.name}' has {u.api_keys} API key(s); an API key carries all of that user's privileges.", u))
+        if u.ssh_keys_set:
+            findings.append(Finding("user_ssh_keys", "info", f"User '{u.name}' has authorized SSH keys.", u))
+    return findings
 
 
 def check_default_block_logging(settings: SystemSettings) -> list[Finding]:
@@ -894,6 +965,9 @@ MANAGEMENT_CHECKS = (
     ("webgui_settings", check_webgui_settings),
 )
 SETTINGS_CHECKS = (
+    ("admin_without_second_factor", check_user_accounts),
+    ("user_api_keys", check_user_accounts),
+    ("user_ssh_keys", check_user_accounts),
     ("default_block_logging", check_default_block_logging),
     ("remote_logging", check_remote_logging),
     ("lockout_protection", check_lockout_protection),
@@ -931,6 +1005,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     known_aliases = aliases(root)
     management = management_settings(root)
     settings = system_settings(root)
+    users, group_count, restricted_groups = user_accounts(root)
     present = {tag.lower() for tag in (e.tag for e in root.iter()) if isinstance(tag, str)}
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
@@ -943,7 +1018,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         + check_default_block_logging(settings)
         + check_remote_logging(settings)
         + check_lockout_protection(settings, management)
-        + check_dns_listen(settings),
+        + check_dns_listen(settings)
+        + check_user_accounts(users),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -965,6 +1041,15 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
                              "rules": len(root.findall("nat/outbound/rule"))},
             "one_to_one_nat_rules": len(root.findall("nat/onetoone")),
             "system_settings": settings.summary(),
+            "accounts": {
+                "users": len(users), "enabled_users": sum(1 for u in users if u.enabled),
+                "administrators": sum(1 for u in users if u.enabled and u.administrator),
+                "groups": group_count, "groups_with_source_networks": restricted_groups,
+                "api_keys_counted": sum(u.api_keys for u in users),
+                "api_key_note": "API keys are counted from child entries of each user's apikeys element; the lab's "
+                                "own working key does not appear in its config download, so a count of 0 is not proof "
+                                "that no API key exists.",
+            },
             "other_services": {
                 name: "present in config, not analysed" if any(name in tag for tag in present) else "not present"
                 for name in _NOT_PRESENT_PROBES

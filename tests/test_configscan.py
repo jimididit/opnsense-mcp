@@ -39,8 +39,8 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
                                  "wan_block_private", "wide_open_pass", "firewall_services_open", "ssh_settings",
-                                 "webgui_settings", "default_block_logging", "remote_logging", "lockout_protection",
-                                 "dns_listen"]
+                                 "webgui_settings", "admin_without_second_factor", "user_api_keys", "user_ssh_keys",
+                                 "default_block_logging", "remote_logging", "lockout_protection", "dns_listen"]
     assert cov["other_services"] == {"upnp": "not present", "snmp": "not present"}
     assert cov["management_settings_found"] is False
     assert cov["wan_interface_found"] is False
@@ -117,7 +117,7 @@ def test_legacy_rule_with_missing_sections_defaults_to_any():
 def test_max_findings_caps_the_list_but_not_the_counts():
     xml = config("".join(rule(f"u{i}", seq=str(i)) for i in range(5)))
     out = configscan.review(xml, max_findings=2)
-    assert out["finding_counts"] == {"medium": 10, "info": 1} and out["findings_returned"] == 2 and len(out["findings"]) == 2
+    assert out["finding_counts"] == {"medium": 10, "info": 2} and out["findings_returned"] == 2 and len(out["findings"]) == 2
 
 
 @pytest.mark.parametrize("xml", [
@@ -498,3 +498,38 @@ def test_upnp_and_snmp_are_reported_as_not_analysed_when_present():
     out = configscan.review(config("", extra="<OPNsense><miniupnpd><general><enabled>1</enabled></general>"
                                              "</miniupnpd></OPNsense>"))
     assert out["coverage"]["other_services"] == {"upnp": "present in config, not analysed", "snmp": "not present"}
+
+
+USERS = (
+    "<system><user><uid>0</uid><name>root</name><password>TOPSECRET-HASH</password><otp_seed/>"
+    "<authorizedkeys/><apikeys/><priv/></user>"
+    "<user><uid>2001</uid><name>tempuser</name><password>TOPSECRET-HASH</password>"
+    "<otp_seed>TOPSECRET-SEED</otp_seed><authorizedkeys>ssh-ed25519 TOPSECRET-KEY</authorizedkeys>"
+    "<apikeys><item><key>TOPSECRET-APIKEY</key><secret>TOPSECRET-SECRET</secret></item></apikeys>"
+    "<priv>page-all</priv><email>TOPSECRET@example.com</email></user>"
+    "<user><uid>2002</uid><name>gone</name><disabled>1</disabled><otp_seed/><priv>page-all</priv></user>"
+    "<user><uid>2003</uid><name>helper</name><otp_seed/><priv>page-diag</priv></user>"
+    "<group><gid>1999</gid><name>admins</name><priv>page-all</priv><member>0</member><source_networks/></group>"
+    "<group><gid>2000</gid><name>ops</name><priv>page-diag</priv><member>2003</member>"
+    "<source_networks>192.168.1.0/24</source_networks></group></system>"
+)
+
+
+def test_user_accounts_report_flags_only_and_never_secrets():
+    base = config("")
+    start, end = base.index("<system>"), base.index("</system>") + len("</system>")
+    out = configscan.review(base[:start] + USERS + base[end:])  # replace the fixture's own system section
+    by_check = {}
+    for f in out["findings"]:
+        if "user" in f:
+            by_check.setdefault(f["check"], []).append((f["severity"], f["user"]["name"]))
+    # root is an admin through the admins group and has no OTP; tempuser has OTP; the disabled admin is skipped.
+    assert by_check == {
+        "admin_without_second_factor": [("low", "root")],
+        "user_api_keys": [("info", "tempuser")],
+        "user_ssh_keys": [("info", "tempuser")],
+    }
+    acc = out["coverage"]["accounts"]
+    assert (acc["users"], acc["enabled_users"], acc["administrators"], acc["groups"]) == (4, 3, 2, 2)
+    assert acc["groups_with_source_networks"] == 1 and acc["api_keys_counted"] == 1
+    assert "TOPSECRET" not in str(out) and "example.com" not in str(out)

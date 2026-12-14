@@ -557,6 +557,10 @@ def opn_config_review(
     many remote syslog destinations are enabled (host names and certificates are never read), whether the
     anti-lockout rule and the SSH lockout are disabled, and which DNS resolvers (Unbound, Dnsmasq) answer on
     which interfaces. UPnP and SNMP are only detected (`coverage.other_services`), never analysed.
+    Local users (findings concern a `user`): name, enabled, administrator (page-all, directly or through a
+    group), and only whether an OTP seed and authorized SSH keys are set plus a count of API key entries.
+    Passwords, hashes, seeds, keys, e-mail addresses and comments are never copied. An API key count of 0 is not
+    proof (see `coverage.accounts.api_key_note`).
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

@@ -561,6 +561,9 @@ def opn_config_review(
     group), and only whether an OTP seed and authorized SSH keys are set plus a count of API key entries.
     Passwords, hashes, seeds, keys, e-mail addresses and comments are never copied. An API key count of 0 is not
     proof (see `coverage.accounts.api_key_note`).
+    Intrusion detection (findings concern `ids`): whether Suricata is enabled, its mode (IDS only or inline), the
+    interfaces it watches, whether home networks are set, and how many rule sets and user rules are enabled.
+    Rule set names and rule text are never read.
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

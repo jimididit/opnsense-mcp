@@ -217,6 +217,20 @@ def _services_shapes(root: Any) -> dict[str, Any]:
     return out
 
 
+def _ids_shapes(root: Any) -> dict[str, Any]:
+    """Layout of the IDS (Suricata) settings for the IDS config checks. Plain values for the general block,
+    ruleset files, policies and user rules (first three each). Lab diagnostic only."""
+    out: dict[str, Any] = {}
+    general = root.find("OPNsense/IDS/general")
+    out["general"] = None if general is None else _plain_children(general)
+    for name, path in (("rulesets", "OPNsense/IDS/files/file"), ("policies", "OPNsense/IDS/policies/policy"),
+                       ("user rules", "OPNsense/IDS/userDefinedRules/rule")):
+        items = root.findall(path)
+        out[name] = {"count": len(items), "first": [_plain_children(i) for i in items[:3]]}
+    out["IDS child tags"] = [c.tag for c in root.find("OPNsense/IDS") or []]
+    return out
+
+
 _ALIAS_PATHS = ("OPNsense/Firewall/Alias/aliases/alias", "aliases/alias")
 
 
@@ -261,6 +275,7 @@ def _raw_shape(body: RawBody, newest_id: str) -> dict[str, Any]:
         "management": _management_shapes(root),
         "services": _services_shapes(root),
         "accounts": _users_shapes(root),
+        "ids": _ids_shapes(root),
         "revision (time, username, description only)": rev,
         "newest id from backup_list": newest_id,
         # The header name is config-<hostname>.<domain>-<backup file name without its own "config-" prefix>.

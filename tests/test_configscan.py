@@ -40,7 +40,8 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
                                  "wan_block_private", "wide_open_pass", "firewall_services_open", "ssh_settings",
                                  "webgui_settings", "admin_without_second_factor", "user_api_keys", "user_ssh_keys",
-                                 "default_block_logging", "remote_logging", "lockout_protection", "dns_listen"]
+                                 "default_block_logging", "remote_logging", "lockout_protection", "dns_listen",
+                                 "ids_settings"]
     assert cov["other_services"] == {"upnp": "not present", "snmp": "not present"}
     assert cov["management_settings_found"] is False
     assert cov["wan_interface_found"] is False
@@ -545,3 +546,54 @@ def test_authorized_keys_are_decoded_and_whitespace_only_values_do_not_count():
     assert keys("Cg==") == []  # base64 of a newline only
     assert keys("") == []
     assert len(keys("not base64!")) == 1  # undecodable: counted as set, never guessed away
+
+
+def ids(enabled="1", mode="pcap", interfaces="lan", homenet="10.0.0.0/8", files="", rules=""):
+    return ("<OPNsense><IDS><general>"
+            f"<enabled>{enabled}</enabled><mode>{mode}</mode><interfaces>{interfaces}</interfaces>"
+            f"<homenet>{homenet}</homenet></general><files>{files}</files>"
+            f"<userDefinedRules>{rules}</userDefinedRules></IDS></OPNsense>")
+
+
+def ids_checks(out):
+    return sorted((f["severity"], f["check"]) for f in out["findings"] if f["check"].startswith("ids_"))
+
+
+def test_ids_absent_gives_no_findings_and_says_not_configured():
+    out = configscan.review(config(""))
+    assert ids_checks(out) == [] and out["coverage"]["intrusion_detection"] == "not configured"
+
+
+def test_ids_disabled_is_info_only():
+    out = configscan.review(config("", extra=ids(enabled="0")))
+    assert ids_checks(out) == [("info", "ids_disabled")]
+
+
+def test_ids_only_mode_with_enabled_ruleset_is_info_detect_only():
+    files = ("<file uuid='a'><filename>TOPSECRET.rules</filename><enabled>1</enabled></file>"
+             "<file uuid='b'><filename>x.rules</filename><enabled>0</enabled></file>")
+    out = configscan.review(config("", extra=ids(files=files)))
+    assert ids_checks(out) == [("info", "ids_detect_only")]
+    cov = out["coverage"]["intrusion_detection"]
+    assert (cov["rulesets"], cov["rulesets_enabled"], cov["interfaces"]) == (2, 1, ["lan"])
+    assert "TOPSECRET" not in str(out)
+
+
+def test_ids_inline_mode_is_not_reported_as_detect_only():
+    files = "<file><enabled>1</enabled></file>"
+    out = configscan.review(config("", extra=ids(mode="divert", files=files)))
+    assert ids_checks(out) == []
+    assert out["coverage"]["intrusion_detection"]["mode"].startswith("inline")
+
+
+def test_ids_no_interface_no_rules_and_empty_homenet():
+    out = configscan.review(config("", extra=ids(interfaces="", homenet="")))
+    assert ids_checks(out) == [("low", "ids_homenet_empty"), ("medium", "ids_no_interface"),
+                               ("medium", "ids_no_rules")]
+
+
+def test_ids_enabled_user_alert_rule_counts_as_rule_but_pass_rule_does_not():
+    alert = "<rule><enabled>1</enabled><action>alert</action></rule>"
+    passed = "<rule><enabled>1</enabled><action>pass</action></rule>"
+    assert ("medium", "ids_no_rules") not in ids_checks(configscan.review(config("", extra=ids(rules=alert))))
+    assert ("medium", "ids_no_rules") in ids_checks(configscan.review(config("", extra=ids(rules=passed))))

@@ -32,8 +32,8 @@ _PRIVATE_RANGES = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.
 _NOT_ANALYSED = (
     "outbound NAT rules", "1:1 NAT rules", "automatic rules", "floating rules", "IPv6 isolation",
     "rule order between new-style and legacy rules", "pass rules with specific destinations",
-    "settings other than web GUI, SSH, default-block logging, remote syslog, lockout protection and DNS listen "
-    "interfaces (users, certificates, VPN, DHCP, NTP, ...)",
+    "settings other than web GUI, SSH, default-block logging, remote syslog, lockout protection, DNS listen "
+    "interfaces, users and intrusion detection settings (certificates, VPN, DHCP, NTP, ...)",
 )
 _SYSLOG_DESTINATIONS = "OPNsense/Syslog/destinations/destination"
 _NOT_PRESENT_PROBES = ("upnp", "snmp")
@@ -261,6 +261,31 @@ class UserAccount:
 
 
 @dataclass(frozen=True)
+class IdsSettings:
+    """Intrusion detection (Suricata) settings. Layout confirmed on the lab: `OPNsense/IDS/general` holds enabled,
+    mode ("pcap" is IDS only; any other value inspects in line, so it can block), interfaces (comma separated) and
+    homenet; `OPNsense/IDS/files/file` entries are rule sets (filename, enabled); `userDefinedRules/rule` entries
+    have enabled and action. Only flags, counts and the interface names are read."""
+
+    present: bool
+    enabled: bool
+    mode: str
+    interfaces: tuple[str, ...]
+    homenet_set: bool
+    rulesets: int
+    rulesets_enabled: int
+    user_rules_enabled: int
+    sequence: str = "0"
+    origin: str = "ids"
+
+    def summary(self) -> dict[str, Any]:
+        return {"enabled": self.enabled, "mode": "IDS only (detects, never blocks)" if self.mode == "pcap"
+                else f"inline ({self.mode or 'unset'}): can block", "interfaces": list(self.interfaces),
+                "home_networks_set": self.homenet_set, "rulesets": self.rulesets,
+                "rulesets_enabled": self.rulesets_enabled, "user_rules_enabled": self.user_rules_enabled}
+
+
+@dataclass(frozen=True)
 class Alias:
     """A network or host alias, read for its name, type and address list only. Other alias types (URL tables,
     GeoIP, ports, ...) are recorded by name and type but their content is never read."""
@@ -275,12 +300,12 @@ class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings | UserAccount
+    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings | UserAccount | IdsSettings
     detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
         key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management",
-               SystemSettings: "settings", UserAccount: "user"}.get(
+               SystemSettings: "settings", UserAccount: "user", IdsSettings: "ids"}.get(
             type(self.subject), "rule")
         out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
         if self.detail:
@@ -521,6 +546,49 @@ def system_settings(root: Element) -> SystemSettings:
         ),
         resolvers=tuple(resolvers),
     )
+
+
+def ids_settings(root: Element) -> IdsSettings:
+    general = root.find("OPNsense/IDS/general")
+    if general is None:
+        return IdsSettings(False, False, "", (), False, 0, 0, 0)
+    files = root.findall("OPNsense/IDS/files/file")
+    return IdsSettings(
+        present=True,
+        enabled=_flag(general, "enabled"),
+        mode=_text(general, "mode", 20),
+        interfaces=_interface_list(general, "interfaces"),
+        homenet_set=bool((general.findtext("homenet") or "").strip()),
+        rulesets=len(files),
+        rulesets_enabled=sum(1 for f in files if _flag(f, "enabled")),
+        user_rules_enabled=sum(1 for r in root.findall("OPNsense/IDS/userDefinedRules/rule")
+                               if _flag(r, "enabled") and _text(r, "action", 10) != "pass"),
+    )
+
+
+def check_ids_settings(ids: IdsSettings) -> list[Finding]:
+    if not ids.present:
+        return []
+    if not ids.enabled:
+        return [Finding("ids_disabled", "info", "Intrusion detection (Suricata) is not enabled.", ids)]
+    findings = []
+    if not ids.interfaces:
+        findings.append(Finding(
+            "ids_no_interface", "medium", "Intrusion detection is enabled but listens on no interface, so it "
+            "inspects no traffic.", ids))
+    elif ids.mode == "pcap":
+        findings.append(Finding(
+            "ids_detect_only", "info", "Intrusion detection runs in IDS-only mode on " + ", ".join(ids.interfaces)
+            + ": it raises alerts but never blocks traffic.", ids))
+    if ids.rulesets_enabled == 0 and ids.user_rules_enabled == 0:
+        findings.append(Finding(
+            "ids_no_rules", "medium", "Intrusion detection is enabled but no rule set or user rule is enabled, so "
+            "it can detect nothing.", ids))
+    if not ids.homenet_set:
+        findings.append(Finding(
+            "ids_homenet_empty", "low", "No home networks are set for intrusion detection, so rules that depend on "
+            "inside and outside addresses cannot match correctly.", ids))
+    return findings
 
 
 def _set(el: Element, tag: str) -> bool:
@@ -986,6 +1054,7 @@ SETTINGS_CHECKS = (
     ("remote_logging", check_remote_logging),
     ("lockout_protection", check_lockout_protection),
     ("dns_listen", check_dns_listen),
+    ("ids_settings", check_ids_settings),
 )
 INTERFACE_CHECKS = (
     ("wan_block_bogons", check_wan_interface_blocking),
@@ -1020,6 +1089,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     management = management_settings(root)
     settings = system_settings(root)
     users, group_count, restricted_groups = user_accounts(root)
+    ids = ids_settings(root)
     present = {tag.lower() for tag in (e.tag for e in root.iter()) if isinstance(tag, str)}
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
@@ -1033,7 +1103,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         + check_remote_logging(settings)
         + check_lockout_protection(settings, management)
         + check_dns_listen(settings)
-        + check_user_accounts(users),
+        + check_user_accounts(users)
+        + check_ids_settings(ids),
         key=lambda f: (_SEVERITY_ORDER[f.severity], f.check, f.subject.origin, f.subject.sequence.zfill(10)),
     )
     counts: dict[str, int] = {}
@@ -1064,6 +1135,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
                                 "own working key does not appear in its config download, so a count of 0 is not proof "
                                 "that no API key exists.",
             },
+            "intrusion_detection": ids.summary() if ids.present else "not configured",
             "other_services": {
                 name: "present in config, not analysed" if any(name in tag for tag in present) else "not present"
                 for name in _NOT_PRESENT_PROBES

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Evaluation for the opnsense-mcp server (anthropic-skills:mcp-builder, phase 4).
+  Ten read-only, independent questions. Answers were checked by hand against real tool output from the lab VM
+  (OPNsense 26.7.11p1) on 2026-12-15, using opn_config_history (90 revisions), opn_gateways, opn_interfaces,
+  opn_services and opn_ids_rulesets.
+
+  Stability: the history questions rest on revisions from 2026-12-12 to 2026-12-13, which do not change, but the
+  firewall prunes old revisions by its backup-count setting, so they hold only while those revisions are kept.
+  The gateway, service and rule-set questions describe the lab's baseline and must be re-checked if the lab is
+  rebuilt. Timestamps are UTC as the history tool reports them.
+-->
+<evaluation>
+  <qa_pair>
+    <question>The lab firewall has an API user for this project. When the access-control group that carries that user's privileges was first created, which revision recorded it? Answer with the revision timestamp in UTC as YYYY-MM-DD HH:MM:SS.</question>
+    <answer>2026-12-13 00:57:00</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Counting only revisions whose author is the console itself (shown as "(root)" with no source address), how many were saved strictly after the factory-default configuration revision and strictly before the revision that created the project's API user account? Answer with a number.</question>
+    <answer>9</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>On 2026-12-13 (UTC), how many firewall filter rules were deleted through the API? Deleting port-forward (destination NAT) rules does not count. Answer with a number.</question>
+    <answer>6</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A temporary local user was created and later removed again. How many seconds passed between the revision that created it and the revision that recorded its removal? Answer with a number.</question>
+    <answer>338</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A single custom intrusion-detection rule was added through the API and later deleted through the API. How many seconds did it exist, from the revision that added it to the revision that deleted it? Answer with a number.</question>
+    <answer>2169</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Two firewall filter rules were each moved with a "move before" call and deleted later on 2026-12-13. Exactly one of them was also toggled (switched on or off) between its move and its deletion. Give the first 8 characters of that rule's UUID.</question>
+    <answer>9076ba6b</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many revisions recorded a toggle (enable or disable) of a destination NAT (port-forward) rule? Toggles of ordinary filter rules do not count. Answer with a number.</question>
+    <answer>6</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The WAN interface obtains its IPv4 address by DHCP. What is the IPv4 address of the gateway that the firewall learned this way? Answer with the address only.</question>
+    <answer>192.168.91.2</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The firewall's service list marks some services as locked, meaning they cannot be stopped from the GUI. How many services are locked? Answer with a number.</question>
+    <answer>6</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many intrusion-detection rule sets does the firewall list in total, whether or not they are enabled or downloaded? Answer with a number.</question>
+    <answer>65</answer>
+  </qa_pair>
+</evaluation>

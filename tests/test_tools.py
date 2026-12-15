@@ -683,7 +683,8 @@ def test_config_history_ok(use_api):
     out = server.opn_config_history(limit=1)
     assert seen == [("GET", "/api/core/backup/backups/this")]
     assert (out["total"], out["returned"]) == (2, 1)
-    assert out["entries"] == [{"time": "2026-12-13T06:03:00+00:00", "username": "root@192.168.71.1",
+    assert out["entries"] == [{"time": "2026-12-13T06:03:00+00:00", "epoch": 1797000000.1,
+                               "username": "root@192.168.71.1",
                                "description": "(system): saved", "filesize": 51234, "id": "config-1797000003.1.xml"}]
     assert "time_iso" not in out["entries"][0]
 
@@ -716,6 +717,19 @@ def test_config_history_rejects_bad_filters(use_api, kwargs):
     use_api(lambda r: httpx.Response(200, json={"items": []}))
     with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
         server.opn_config_history(**kwargs)
+
+
+def test_config_history_epoch_comes_from_time_then_from_the_id(use_api):
+    items = [
+        _revision(1, time="1797152999.782"),
+        _revision(2, time="soon", id="config-1797304321.4447.xml"),
+        _revision(3, time=None, id="config-1797304322.xml"),
+        _revision(4, time="1e9", id="../../x"),
+        _revision(5, time="1797152999.1234567891", id="../x"),
+    ]
+    use_api(lambda r: httpx.Response(200, json={"items": items}))
+    epochs = [e["epoch"] for e in server.opn_config_history()["entries"]]
+    assert epochs == [1797152999.782, 1797304321.4447, 1797304322.0, None, None]
 
 
 def test_config_history_cleans_untrusted_and_odd_values(use_api):

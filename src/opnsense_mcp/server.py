@@ -516,6 +516,17 @@ def opn_log_pass_review(
 _REVISION_ID_RE = re.compile(r"config-[0-9A-Za-z._-]{1,60}\.xml")
 _ISO_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)")
 _HISTORY_TEXT_MAX = 200
+_EPOCH_RE = re.compile(r"[0-9]{9,10}(\.[0-9]{1,9})?")
+
+
+def _history_epoch(raw_time: Any, revision_id: str) -> float | None:
+    """Save time as seconds since 1970 with the fraction: the firewall's `time` value, else the number inside the
+    revision id (`config-<seconds>.<fraction>.xml`). None when neither is a plain number."""
+    inner = revision_id[len("config-"):-len(".xml")] if _REVISION_ID_RE.fullmatch(revision_id) else ""
+    for candidate in (str(raw_time), inner):
+        if _EPOCH_RE.fullmatch(candidate):
+            return round(float(candidate), 4)
+    return None
 
 
 _BOUND_RE = re.compile(r"\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d{1,6})?)?(Z|[+-]\d\d:\d\d)?)?")
@@ -580,10 +591,11 @@ def opn_config_history(
 
     Needs 'Diagnostics: Configuration History'. That privilege also allows restoring and deleting
     revisions; those endpoints are blocked here and this tool only lists. Each entry has `time` (ISO 8601 with
-    the firewall's UTC offset, whole seconds), `username`, `description` (what changed, as recorded), `filesize`
+    the firewall's UTC offset, whole seconds), `epoch` (the same moment as seconds since 1970 with the
+    fraction, for exact gaps; null when unavailable), `username`, `description` (what changed, as recorded), `filesize`
     and `id`. In `username`, `root@<address>` is a change made in the web GUI or through the API from that
-    address, and `(root)` with no address is a change made at the console or by a system script. The `id` embeds
-    the save time with fractional seconds, so two revisions in the same second still sort correctly. For an
+    address, and `(root)` with no address is a change made at the console or by a system script. Two revisions
+    in the same second differ only in `epoch` and `id`. For an
     API call the description is the call path, for example `/api/firewall/filter/toggle_rule/<uuid>`: it names
     the action and the item but not the new state (a toggle does not say on or off). Revisions are pruned by
     the firewall's backup-count setting, so a missing older revision does not prove that nothing changed.
@@ -615,6 +627,7 @@ def opn_config_history(
         entries.append(
             {
                 "time": stamp if _ISO_TIME_RE.fullmatch(stamp) else "",
+                "epoch": _history_epoch(item.get("time"), rid),
                 "username": clean_text(item.get("username", ""), _HISTORY_TEXT_MAX),
                 "description": clean_text(item.get("description", ""), _HISTORY_TEXT_MAX),
                 "filesize": size if isinstance(size, int) and not isinstance(size, bool) else None,

@@ -337,16 +337,22 @@ class OPNsenseAPI:
         finally:
             _audit.warning("probe kind=%s target=%s outcome=%s", clean_text(kind, 12), clean_text(target, 45), outcome)
 
-    def _ping_remove(self, job: str) -> bool:
-        for _ in range(2):
+    def _ping_remove(self, job: str) -> str:
+        """Remove a ping job. Returns "" when it is gone, otherwise the reason of the last failure (cleaned)."""
+        reason = ""
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1.0)
             try:
                 res = self._probe_call("ping_remove", job)
                 if isinstance(res, dict) and res.get("status") == "ok":
-                    return True
-            except ApiError:
-                pass
-        _audit.warning("ping job %s could not be removed: remove it in the GUI (Interfaces: Diagnostics: Ping)", job)
-        return False
+                    return ""
+                reason = "answer: " + clean_text(res.get("status") if isinstance(res, dict) else type(res).__name__, 30)
+            except ApiError as exc:
+                reason = clean_text(str(exc), 80)
+        _audit.warning("ping job %s could not be removed (%s): remove it in the GUI (Interfaces: Diagnostics: Ping)",
+                       job, reason)
+        return reason
 
     def _sweep_stale_pings(self) -> None:
         """Remove ping jobs this server left behind (a killed server never reached its `finally`, and the firewall
@@ -391,9 +397,10 @@ class OPNsenseAPI:
                 if attempt < PING_POLLS - 1:
                     time.sleep(0.5)
         finally:
-            removed = self._ping_remove(job)
-        if not removed:
-            raise ApiError(f"ping job {job} could not be removed; remove it in the GUI (Interfaces: Diagnostics: Ping)")
+            leftover = self._ping_remove(job)
+        if leftover:
+            raise ApiError(f"ping job {job} could not be removed ({leftover}); remove it in the GUI "
+                           "(Interfaces: Diagnostics: Ping)")
         return {"job": row}
 
     def _traceroute(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> dict[str, Any]:

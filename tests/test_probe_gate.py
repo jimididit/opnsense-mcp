@@ -300,7 +300,9 @@ def test_failed_remove_raises_and_names_the_job(nosleep):
     fw = Firewall(remove_status="failed")
     with pytest.raises(ac.ApiError, match=JOB):
         api_for(fw).probe("ping", "192.168.71.1")
-    assert fw.paths().count(f"diagnostics/ping/remove/{JOB}") == 2
+    assert fw.paths().count(f"diagnostics/ping/remove/{JOB}") == 3
+    with pytest.raises(ac.ApiError, match="answer: failed"):
+        api_for(Firewall(remove_status="failed")).probe("ping", "192.168.71.1")
 
 
 @pytest.mark.parametrize("created", [

@@ -103,6 +103,30 @@ def test_privilege_filter_matches_direct_group_and_full_access_holders():
     assert {g["name"] for g in none["groups"]} == {"admins"}  # only full access reaches it
 
 
+def test_counts_by_severity_and_privilege_counts():
+    out = access.access_review(LAB)
+    assert out["findings_by_severity"] == {"low": 1, "info": 2}
+    groups, users = by_name(out["groups"]), by_name(out["users"])
+    assert groups["mcp-test"]["privilege_count"] == 3 and groups["admins"]["privilege_count"] == 1
+    assert users["mcp-lab"]["privilege_count"] == 3 and users["root"]["privilege_count"] == 1
+
+
+def test_name_filter_returns_the_subject_with_its_groups_or_members_and_their_findings():
+    user_view = access.access_review(LAB, name="MCP-LAB")
+    assert [u["name"] for u in user_view["users"]] == ["mcp-lab"]
+    assert [g["name"] for g in user_view["groups"]] == ["mcp-test"]
+    assert user_view["filter"] == {"groups_matching": 1, "users_matching": 1, "name": "MCP-LAB"}
+    assert user_view["findings"] == [] and user_view["findings_by_severity"] == {}
+    group_view = access.access_review(LAB, name="admins")
+    assert [u["name"] for u in group_view["users"]] == ["root"]
+    assert {f["check"] for f in group_view["findings"]} == {"stale_group_member", "full_access_group_unrestricted"}
+    assert access.access_review(LAB, name="nobody")["groups"] == []
+    both = access.access_review(LAB, name="mcp-lab", privilege="services-ids")
+    assert both["filter"]["privilege"] == "services-ids" and both["filter"]["name"] == "mcp-lab"
+    with pytest.raises(ValueError, match="name"):
+        access.access_review(LAB, name="a b")
+
+
 def test_caps_report_truncation_and_filter_rejects_odd_text():
     out = access.access_review(LAB, max_groups=1, max_users=1)
     assert len(out["groups"]) == 1 and len(out["users"]) == 1 and out["coverage"]["truncated"] is True

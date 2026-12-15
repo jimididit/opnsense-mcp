@@ -822,7 +822,7 @@ def test_access_review_errors_are_clean(use_api):
         server.opn_access_review()
     assert "TOPSECRET" not in str(exc.value)
     use_api(_config_router("<?xml version='1.0'?><opnsense/>"))
-    for kw in ({"max_groups": 0}, {"max_users": 501}, {"max_users": True}, {"privilege": "a b"}):
+    for kw in ({"max_groups": 0}, {"max_users": 501}, {"max_users": True}, {"privilege": "a b"}, {"name": "a b"}):
         with pytest.raises(ValueError):
             server.opn_access_review(**kw)
 

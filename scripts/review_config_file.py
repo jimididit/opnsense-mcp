@@ -2,7 +2,7 @@
 
 Usage: uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML [--max-findings 200]
        uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML --shape
-       uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML --access [--privilege page-services-ids]
+       uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML --access [--privilege ID] [--name NAME]
 
 --access prints the groups, users and privileges (the opn_access_review output, no passwords, keys or seeds);
 --privilege keeps only the groups and users that hold that privilege.
@@ -64,6 +64,7 @@ def main() -> int:
     parser.add_argument("--shape", action="store_true", help="print element names only, no values")
     parser.add_argument("--access", action="store_true", help="print groups, users and privileges")
     parser.add_argument("--privilege", default="", help="with --access: only holders of this privilege")
+    parser.add_argument("--name", default="", help="with --access: only this user or group, plus related ones")
     ns = parser.parse_args()
     if not ns.path.is_file() or ns.path.stat().st_size > MAX_BYTES:
         print("ERROR: not a file, or larger than 5 MB", file=sys.stderr)
@@ -73,7 +74,7 @@ def main() -> int:
         if ns.shape:
             result = _shape(text)
         elif ns.access:
-            result = access.access_review(text, ns.privilege)
+            result = access.access_review(text, ns.privilege, name=ns.name)
         else:
             result = configscan.review(text, max_findings=ns.max_findings)
     except (configscan.ConfigScanError, ValueError) as exc:

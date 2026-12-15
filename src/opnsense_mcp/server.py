@@ -727,11 +727,16 @@ def opn_access_review(
     ] = "",
     max_groups: Annotated[int, Field(ge=1, le=500, description="Most groups to return, 1-500")] = 100,
     max_users: Annotated[int, Field(ge=1, le=500, description="Most users to return, 1-500")] = 100,
+    name: Annotated[
+        str, Field(max_length=80, pattern=r"^[A-Za-z0-9_.-]*$",
+                   description="Only the user or group with exactly this name, plus its groups or members")
+    ] = "",
 ) -> dict[str, Any]:
     """Who can do what: groups, users and their privileges, from the saved config. Read-only.
 
-    Needs 'Diagnostics: Configuration History' (the same config download as `opn_config_review`; the document is
-    parsed in memory and only the fields below are returned). OPNsense privileges are page-level, so a group's
+    Needs 'Diagnostics: Configuration History' (page id page-diagnostics-configurationhistory: the privilege that
+    also lets an account download config.xml; the same download as `opn_config_review`; the document is parsed in
+    memory and only the fields below are returned). OPNsense privileges are page-level, so a group's
     privilege list is the real access boundary. `groups`: name, scope, description, `members` (user names;
     `unknown_member_ids` match no user, for example a deleted account), `source_networks`, `full_access` (the
     all-pages privilege), `privileges` (page ids) and `sensitive_privileges`, a PARTIAL list of ids that reach
@@ -739,7 +744,10 @@ def opn_access_review(
     advanced settings: it is not confirmed against the 26.7 ACL list, so read `privileges` too. `users`: name,
     enabled, groups, `direct_privileges` (set on the user itself, outside every group's Source Networks),
     `effective_privileges` (own plus groups; full access shows as just the all-pages id), `restricted_by_groups`,
-    and only whether an OTP seed and SSH keys are set plus a count of API key entries. With `privilege`, only the
+    and only whether an OTP seed and SSH keys are set plus a count of API key entries. Groups and users carry a
+    `privilege_count`, and `findings_by_severity` counts the findings. With `name`, only the user or group of that
+    exact name (case-insensitive) comes back, together with the groups it belongs to or the users in it, and only
+    their findings. With `privilege`, only the
     groups and users that hold it (directly, through a group or through all pages) are returned, each with
     `matched_by`. `findings`: stale members, empty groups, unrestricted full access, direct privileges, mixed
     group restrictions, disabled full-access users, API users without a Source Networks group. Source Networks is
@@ -752,7 +760,7 @@ def opn_access_review(
     _check_int("max_users", max_users, 1, 500)
     text, source = _saved_config()
     try:
-        result = access.access_review(text, privilege, max_groups, max_users)
+        result = access.access_review(text, privilege, max_groups, max_users, name)
     except configscan.ConfigScanError as exc:
         raise ApiError(str(exc)) from None
     result["source"] = source

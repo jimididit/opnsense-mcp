@@ -70,10 +70,16 @@ def _finding(check: str, severity: str, text: str, kind: str, name: str) -> dict
     return {"check": check, "severity": severity, "text": text, "subject": {"kind": kind, "name": name}}
 
 
-def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max_users: int = 100) -> dict[str, Any]:
+def access_review(
+    xml_text: str, privilege: str = "", max_groups: int = 100, max_users: int = 100, name: str = ""
+) -> dict[str, Any]:
     if privilege and not _FILTER_RE.fullmatch(privilege):
         raise ValueError("privilege may only contain letters, digits and . _ - (at most 80)")
+    if name and not _FILTER_RE.fullmatch(name):
+        raise ValueError("name may only contain letters, digits and . _ - (at most 80)")
     needle = privilege.lower()
+    wanted = name.lower()  # `name` is reused as a loop variable below
+    name_filter = name
     root = parse_config(xml_text)
     group_els = root.findall("system/group")
     user_els = root.findall("system/user")
@@ -95,7 +101,7 @@ def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max
             "members": [names[m] for m in member_ids if m in names],
             "unknown_member_ids": [m for m in unknown if m.isdigit()][:20],
             "source_networks": nets, "full_access": _FULL_ACCESS in privs,
-            "privileges": privs, "sensitive_privileges": _sensitive(privs),
+            "privileges": privs, "privilege_count": len(privs), "sensitive_privileges": _sensitive(privs),
         }
         groups.append(entry)
         for m in member_ids:
@@ -134,6 +140,7 @@ def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max
             "name": name, "enabled": enabled, "scope": _text(u, "scope", 10), "expires_set": _set(u, "expires"),
             "groups": [g["name"] for g in memberships], "direct_privileges": direct,
             "effective_privileges": [_FULL_ACCESS] if full else effective, "full_access": full,
+            "privilege_count": 1 if full else len(effective),
             "sensitive_privileges": [_FULL_ACCESS] if full else _sensitive(effective),
             "restricted_by_groups": restricting,
             "otp_seed_set": _set(u, "otp_seed"), "ssh_keys_set": _keys_set(u), "api_keys": api_keys,
@@ -165,6 +172,13 @@ def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max
     findings.sort(key=lambda f: (_SEVERITY_ORDER[f["severity"]], f["check"], f["subject"]["name"]))
 
     holders = len(groups) + len(users)
+    if wanted:
+        hit_users = {u["name"] for u in users if u["name"].lower() == wanted}
+        hit_groups = {g["name"] for g in groups if g["name"].lower() == wanted}
+        groups = [g for g in groups if g["name"] in hit_groups or hit_users.intersection(g["members"])]
+        users = [u for u in users if u["name"] in hit_users or hit_groups.intersection(u["groups"])]
+        kept = {g["name"] for g in groups} | {u["name"] for u in users}
+        findings = [f for f in findings if f["subject"]["name"] in kept]
     if needle:
         groups = [g for g in groups if g["full_access"] or any(needle in p.lower() for p in g["privileges"])]
         users = [u for u in users if u["full_access"] or any(needle in p.lower() for p in u["effective_privileges"])]
@@ -174,10 +188,17 @@ def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max
             row["matched_by"] = [_FULL_ACCESS] if row["full_access"] and not hits else hits[:_MATCH_SHOWN]
     shown_groups, shown_users = groups[:max_groups], users[:max_users]
     out: dict[str, Any] = {"revision": _revision(root)}
-    if needle:
-        out["filter"] = {"privilege": privilege, "groups_matching": len(groups), "users_matching": len(users)}
+    if needle or wanted:
+        out["filter"] = {"groups_matching": len(groups), "users_matching": len(users)}
+        if needle:
+            out["filter"]["privilege"] = privilege
+        if wanted:
+            out["filter"]["name"] = name_filter
+    by_severity: dict[str, int] = {}
+    for f in findings:
+        by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
     out |= {
-        "groups": shown_groups, "users": shown_users, "findings": findings,
+        "groups": shown_groups, "users": shown_users, "findings": findings, "findings_by_severity": by_severity,
         "coverage": {
             "groups_total": len(group_els), "users_total": len(user_els),
             "groups_shown": len(shown_groups), "users_shown": len(shown_users),

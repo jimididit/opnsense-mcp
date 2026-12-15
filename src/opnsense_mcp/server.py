@@ -848,7 +848,8 @@ async def opn_apply_plan(
     result: dict[str, Any] = {
         "applied": True, "verified": verified, "action": plan.action, "alias": plan.alias, "address": plan.address,
         "before_revision": plan.before_revision, "after_revision": after_source["newest_saved_revision_id"],
-        "revert": f"System > Configuration > Backups > History: restore {plan.before_revision}",
+        "revert": (f"System > Configuration > Backups > History: restore {plan.before_revision}, then check "
+                   "Firewall > Aliases (press Apply if offered) and that Loaded# matches the entry count"),
     }
     if not verified:
         result["warning"] = ("the change was sent but the saved config does not show it: check the alias in the web "

@@ -274,7 +274,8 @@ def test_apply_add_end_to_end(fw):
     assert out["applied"] is True and out["verified"] is True
     assert out["before_revision"] == plan["before_revision"] and out["after_revision"] == fw.revision
     assert out["after_revision"] != out["before_revision"]
-    assert out["revert"] == f"System > Configuration > Backups > History: restore {plan['before_revision']}"
+    assert out["revert"].startswith(f"System > Configuration > Backups > History: restore {plan['before_revision']}")
+    assert "Apply" in out["revert"] and "Loaded#" in out["revert"]
     (sent,) = fw.writes_sent()
     assert sent.url.path == "/api/firewall/alias_util/add/MCP_TEST_HOSTS"
     assert sent.content == b'{"address":"192.0.2.20"}'

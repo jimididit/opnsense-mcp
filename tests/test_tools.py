@@ -1364,3 +1364,71 @@ def test_alert_summary_rejects_bad_ranges(use_api, kwargs):
     use_api(lambda r: httpx.Response(200, json={"total": 0, "rows": []}))
     with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
         server.opn_ids_alert_summary(**kwargs)
+
+
+# --- opn_ids_alert_summary: bucket_minutes ---
+
+_BUCKET_AGES = [60, 600, 630, 3000, 3700]  # 14:39:00 14:30:00 14:29:30 13:50:00 13:38:20 (NOW is 14:40:00)
+
+
+def test_alert_summary_buckets_fill_empty_buckets_between_first_and_last(use_api):
+    handler, _ = alert_log(_BUCKET_AGES)
+    use_api(handler)
+    out = server.opn_ids_alert_summary(bucket_minutes=5)
+    by_time = {b["start"]: b["count"] for b in out["by_time"]}
+    assert out["bucket_minutes"] == 5 and len(out["by_time"]) == 13
+    assert out["by_time"][0] == {"start": "2026-12-11T13:35:00Z", "count": 1}
+    assert out["by_time"][-1] == {"start": "2026-12-11T14:35:00Z", "count": 1}
+    assert by_time["2026-12-11T13:50:00Z"] == 1 and by_time["2026-12-11T13:45:00Z"] == 0
+    assert by_time["2026-12-11T14:25:00Z"] == 1 and by_time["2026-12-11T14:30:00Z"] == 1
+    assert sum(by_time.values()) == out["alerts_read"] == 5
+    assert "empty_buckets_omitted" not in out and "unplaced" not in out
+
+
+def test_alert_summary_buckets_follow_the_requested_window(use_api):
+    handler, _ = alert_log(_BUCKET_AGES)
+    use_api(handler)
+    out = server.opn_ids_alert_summary(since="2026-12-11T13:30:00Z", until="2026-12-11T14:40:00Z", bucket_minutes=10)
+    starts = [b["start"] for b in out["by_time"]]
+    assert starts[0] == "2026-12-11T13:30:00Z" and starts[-1] == "2026-12-11T14:30:00Z" and len(starts) == 7
+    assert dict((b["start"], b["count"]) for b in out["by_time"])["2026-12-11T13:30:00Z"] == 1  # 13:38:20
+    assert sum(b["count"] for b in out["by_time"]) == 5
+
+
+def test_alert_summary_hour_buckets_and_a_window_with_no_alerts(use_api):
+    handler, _ = alert_log([7200, 9000])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(since="2026-12-11T14:00:00Z", until="2026-12-11T15:00:00Z", bucket_minutes=60)
+    assert out["alerts_read"] == 0 and out["by_time"] == [{"start": "2026-12-11T14:00:00Z", "count": 0}]
+    none = server.opn_ids_alert_summary(bucket_minutes=5)  # no range, alerts exist: data range
+    assert len(none["by_time"]) >= 1
+
+
+def test_alert_summary_too_many_buckets_returns_only_non_empty(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_MAX_BUCKETS", 3)
+    handler, _ = alert_log(_BUCKET_AGES)
+    use_api(handler)
+    out = server.opn_ids_alert_summary(bucket_minutes=5)
+    assert out["empty_buckets_omitted"] is True
+    assert all(b["count"] > 0 for b in out["by_time"]) and sum(b["count"] for b in out["by_time"]) == 5
+
+
+def test_alert_summary_unreadable_times_are_counted_as_unplaced(use_api):
+    rows = [ids_row(flow_id=1, timestamp=stamp(60)), ids_row(flow_id=2, timestamp="garbage")]
+    use_api(lambda r: httpx.Response(200, json={"total": 2, "rows": rows}))
+    out = server.opn_ids_alert_summary(bucket_minutes=5)
+    assert out["unplaced"] == 1 and sum(b["count"] for b in out["by_time"]) == 1
+
+
+def test_alert_summary_without_bucket_minutes_has_no_by_time(use_api):
+    handler, _ = alert_log([60])
+    use_api(handler)
+    out = server.opn_ids_alert_summary()
+    assert "by_time" not in out and "bucket_minutes" not in out
+
+
+@pytest.mark.parametrize("minutes", [0, 1441, -5])
+def test_alert_summary_rejects_bad_bucket_minutes(use_api, minutes):
+    use_api(lambda r: httpx.Response(200, json={"total": 0, "rows": []}))
+    with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
+        server.opn_ids_alert_summary(bucket_minutes=minutes)

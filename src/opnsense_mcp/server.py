@@ -795,6 +795,25 @@ def _alert_epoch(stamp: str) -> float | None:
 
 
 _IDS_KEY_FIELDS = ("timestamp", "flow_id", "alert_sid", "src_ip", "src_port", "dest_ip", "dest_port")
+_MAX_BUCKETS = 1000
+
+
+def _time_buckets(
+    counts: Counter[int], step: int, window: tuple[float | None, float | None]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Counts per time bucket, oldest first, empty buckets included from the first to the last bucket (the
+    requested window when it has both bounds, else the alerts seen). Past `_MAX_BUCKETS` only the non-empty
+    ones are returned and the flag is true."""
+    low, high = window
+    if low is not None and high is not None:
+        first, last = int(low // step), int((high - 1) // step)
+    elif counts:
+        first, last = min(counts), max(counts)
+    else:
+        return [], False
+    if last - first + 1 > _MAX_BUCKETS:
+        return [{"start": _stamp(k * step), "count": counts[k]} for k in sorted(counts)], True
+    return [{"start": _stamp(k * step), "count": counts.get(k, 0)} for k in range(first, last + 1)], False
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -804,6 +823,9 @@ def opn_ids_alert_summary(
     since_hours: Annotated[int | None, Field(ge=1, le=8760, description="Only alerts from the last N hours")] = None,
     since: Annotated[str, _BOUND_FIELD, Field(description="Only alerts at or after this ISO 8601 time")] = "",
     until: Annotated[str, _BOUND_FIELD, Field(description="Only alerts before this ISO 8601 time")] = "",
+    bucket_minutes: Annotated[
+        int | None, Field(ge=1, le=1440, description="Also count alerts per time bucket of this many minutes")
+    ] = None,
 ) -> dict[str, Any]:
     """Summarise intrusion detection (Suricata) alerts (read-only): counts and top lists, no raw alerts.
 
@@ -815,6 +837,12 @@ def opn_ids_alert_summary(
     `since`). The firewall has no time filter, so the tool reads from the newest alert: it skips alerts at or
     after `until` and stops at the first alert older than `since` (skipped alerts do not count toward
     `max_rows`, but a read that has to skip more than 10000 of them ends as 'truncated').
+    `bucket_minutes` (1-1440) adds `by_time`: the number of alerts in each bucket of that many minutes, oldest
+    first, as `{start, count}` with `start` in UTC. Buckets are aligned to the UTC clock (5-minute buckets start
+    at :00, :05, :10 ...; 60 gives whole hours; a bucket holds `start` up to, not including, the next one) and
+    empty buckets are included from the first to the last bucket of the range, or of the alerts seen when
+    the range has no `since` and `until`. A range of more than 1000 buckets returns only the non-empty ones
+    and sets `empty_buckets_omitted`. `unplaced` counts alerts whose time could not be read.
     `status` is 'complete' when the start of the range (or the end of the alert log) was reached and
     'truncated' when `max_rows` ran out first; the firewall gives no exact total beyond a page, so only
     `alerts_read` is a count.
@@ -826,9 +854,14 @@ def opn_ids_alert_summary(
     _check_int("top_n", top_n, 1, _SUMMARY_MAX_TOP)
     if since_hours is not None:
         _check_int("since_hours", since_hours, 1, 8760)
+    if bucket_minutes is not None:
+        _check_int("bucket_minutes", bucket_minutes, 1, 1440)
     low, high, window = _time_window(since_hours, since, until)
     api = _get_api()
     size = min(_IDS_PAGE, max_rows)
+    step = (bucket_minutes or 1) * 60
+    buckets: Counter[int] = Counter()
+    unplaced = 0
     by_action: Counter[str] = Counter()
     by_interface: Counter[str] = Counter()
     signatures: Counter[tuple[int | None, str]] = Counter()
@@ -849,7 +882,7 @@ def opn_ids_alert_summary(
                 stopped_early = True
                 break
             a = _alert(raw)
-            when = _alert_epoch(a["time"]) if window else None
+            when = _alert_epoch(a["time"]) if (window or bucket_minutes) else None
             if high is not None and when is not None and when >= high:
                 continue  # newer than the range: skip, the range starts further down
             if low is not None and when is not None and when < low:
@@ -862,6 +895,11 @@ def opn_ids_alert_summary(
             seen.add(key)
             newest = newest or a["time"]
             oldest = a["time"] or oldest
+            if bucket_minutes:
+                if when is None:
+                    unplaced += 1
+                else:
+                    buckets[int(when // step)] += 1
             by_action[a["action"]] += 1
             by_interface[a["interface"]] += 1
             signatures[(a["sid"], a["signature"])] += 1
@@ -878,7 +916,7 @@ def opn_ids_alert_summary(
     out: dict[str, Any] = {"alerts_read": read, "status": "complete" if complete else "truncated"}
     if window:
         out["window"] = window
-    return out | {
+    out |= {
         "newest": newest,
         "oldest": oldest,
         "duplicates_skipped": duplicates,
@@ -888,6 +926,15 @@ def opn_ids_alert_summary(
         "top_sources": [{"address": k, "count": n} for k, n in sources.most_common(top_n)],
         "top_destinations": [{"address": k, "count": n} for k, n in destinations.most_common(top_n)],
     }
+    if bucket_minutes:
+        by_time, omitted = _time_buckets(buckets, step, (low, high))
+        out["bucket_minutes"] = bucket_minutes
+        out["by_time"] = by_time
+        if omitted:
+            out["empty_buckets_omitted"] = True
+        if unplaced:
+            out["unplaced"] = unplaced
+    return out
 
 
 # Active probes (ping, traceroute) start traffic from the firewall: not read-only, and they reach beyond it.

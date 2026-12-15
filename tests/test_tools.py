@@ -123,6 +123,37 @@ def test_arp_ok(use_api):
                                  "permanent": "False"}
 
 
+ARP_ROWS = [
+    {"ip": "192.168.71.1", "mac": "00:11:22:33:44:55", "intf": "em1", "intf_description": "LAN"},
+    {"ip": "192.168.91.2", "mac": "00:50:56:eb:4d:6f", "intf": "em0", "intf_description": "WAN"},
+    "junk",
+]
+
+
+def test_arp_filters_by_ip(use_api):
+    use_api(lambda r: httpx.Response(200, json=ARP_ROWS))
+    out = server.opn_arp(ip="192.168.91.2")
+    assert (out["total"], out["matched"]) == (2, 1) and out["entries"][0]["mac"] == "00:50:56:eb:4d:6f"
+    assert server.opn_arp(ip="10.9.9.9")["entries"] == []
+    assert server.opn_arp()["matched"] == 2
+
+
+@pytest.mark.parametrize("ip", ["not-an-ip", "192.168.71", "1.2.3.4;ls", "x" * 46, "999.1.1.1"])
+def test_arp_rejects_bad_ip(use_api, ip):
+    use_api(lambda r: httpx.Response(200, json=ARP_ROWS))
+    with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
+        server.opn_arp(ip=ip)
+
+
+def test_ndp_filters_by_ip_ignoring_the_scope_suffix(use_api):
+    rows = [{"ip": "fe80::20c:29ff:feff:cbea%em0", "mac": "00:0c:29:ff:cb:ea", "intf": "em0"},
+            {"ip": "2001:db8::1", "mac": "aa:bb:cc:dd:ee:ff", "intf": "em1"}]
+    use_api(lambda r: httpx.Response(200, json=rows))
+    out = server.opn_ndp(ip="FE80::20c:29ff:feff:cbea")
+    assert (out["total"], out["matched"], out["entries"][0]["intf"]) == (2, 1, "em0")
+    assert server.opn_ndp(ip="2001:0db8:0:0:0:0:0:1")["matched"] == 1
+
+
 def test_arp_403(use_api):
     use_api(lambda r: httpx.Response(403))
     with pytest.raises(ac.ApiError, match="403"):
@@ -149,7 +180,7 @@ def test_ndp_ok(use_api):
     use_api(handler)
     out = server.opn_ndp()
     assert seen == [("GET", "/api/diagnostics/interface/get_ndp")]
-    assert out == {"total": 1, "entries": [{"ip": "fe80::1", "mac": "00:50:56:c0:00:01", "intf": "em1",
+    assert out == {"total": 1, "matched": 1, "entries": [{"ip": "fe80::1", "mac": "00:50:56:c0:00:01", "intf": "em1",
                                             "intf_description": "LAN", "manufacturer": "VMware, Inc."}]}
 
 
@@ -903,8 +934,9 @@ def test_ids_rulesets_counts_and_enabled_not_installed(use_api):
     assert out["counts"] == {"total": 4, "enabled": 2, "installed": 2, "enabled_and_installed": 1}
     assert out["enabled_not_installed"] == ["abuse.ch.threatfox.rules"]
     assert [s["filename"] for s in out["rulesets"]] == ["abuse.ch.feodotracker.rules", "abuse.ch.threatfox.rules"]
-    assert out["rulesets"][0] == {"filename": "abuse.ch.feodotracker.rules", "description": "abuse.ch/Feodo Tracker",
-                                  "enabled": True, "installed": True, "last_updated": "2026/12/10 4:15"}
+    assert out["rulesets"][0] == {"filename": "abuse.ch.feodotracker.rules", "provider": "abuse.ch",
+                                  "description": "abuse.ch/Feodo Tracker", "enabled": True, "installed": True,
+                                  "last_updated": "2026/12/10 4:15"}
     assert "documentation_url" not in str(out)
 
 
@@ -914,6 +946,13 @@ def test_ids_rulesets_show_filter_and_counts_stay_complete(use_api):
         "abuse.ch.feodotracker.rules", "ET.drop.rules"]
     everything = server.opn_ids_rulesets("all")
     assert len(everything["rulesets"]) == 4 and everything["counts"]["total"] == 4
+
+
+def test_ids_rulesets_provider_is_the_text_before_the_slash(use_api):
+    use_api(lambda r: httpx.Response(200, json=RULESETS))
+    providers = {s["filename"]: s["provider"] for s in server.opn_ids_rulesets("all")["rulesets"]}
+    assert providers == {"abuse.ch.feodotracker.rules": "abuse.ch", "abuse.ch.threatfox.rules": "abuse.ch",
+                         "ET.drop.rules": "ET open", "emerging-dns.rules": ""}
 
 
 def test_ids_rulesets_counts_mode_returns_no_list(use_api):

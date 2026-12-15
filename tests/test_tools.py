@@ -970,6 +970,36 @@ def test_ids_rulesets_provider_is_the_text_before_the_slash(use_api):
                          "ET.drop.rules": "ET open", "emerging-dns.rules": ""}
 
 
+def test_ids_rulesets_search_matches_name_or_description_and_defaults_to_all(use_api):
+    use_api(lambda r: httpx.Response(200, json=RULESETS))
+    out = server.opn_ids_rulesets(search="DNS")
+    assert out["show"] == "all" and out["matched"] == 1
+    assert [s["filename"] for s in out["rulesets"]] == ["emerging-dns.rules"]  # not enabled, still found
+    by_text = server.opn_ids_rulesets(search="feodo")
+    assert [s["filename"] for s in by_text["rulesets"]] == ["abuse.ch.feodotracker.rules"]
+    by_provider = server.opn_ids_rulesets(search="ET open")
+    assert [s["filename"] for s in by_provider["rulesets"]] == ["ET.drop.rules"]
+    assert out["counts"]["total"] == 4
+
+
+def test_ids_rulesets_search_combines_with_show(use_api):
+    use_api(lambda r: httpx.Response(200, json=RULESETS))
+    out = server.opn_ids_rulesets(show="enabled", search="abuse")
+    assert out["matched"] == 2 and len(out["rulesets"]) == 2
+    out = server.opn_ids_rulesets(show="installed", search="abuse")
+    assert out["matched"] == 2 and [s["filename"] for s in out["rulesets"]] == ["abuse.ch.feodotracker.rules"]
+    none = server.opn_ids_rulesets(search="zzz")
+    assert none["matched"] == 0 and none["rulesets"] == []
+    assert "matched" not in server.opn_ids_rulesets()
+    assert server.opn_ids_rulesets(show="counts", search="abuse")["rulesets"] == []
+
+
+def test_ids_rulesets_rejects_odd_search(use_api):
+    use_api(lambda r: httpx.Response(200, json=RULESETS))
+    with pytest.raises(ValueError, match="search"):
+        server.opn_ids_rulesets(search="a;b")
+
+
 def test_ids_rulesets_counts_mode_returns_no_list(use_api):
     use_api(lambda r: httpx.Response(200, json=RULESETS))
     out = server.opn_ids_rulesets("counts")

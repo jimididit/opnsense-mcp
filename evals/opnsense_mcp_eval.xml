@@ -7,6 +7,8 @@
 
   Stability: the history questions rest on revisions from 2026-12-12 to 2026-12-13, which do not change, but the
   firewall prunes old revisions by its backup-count setting, so they hold only while those revisions are kept.
+  Revised 2026-12-15: the factory-configuration revision had already been pruned, so question 2 now starts at
+  a fixed time instead (answer 9 became 6).
   The gateway, service and rule-set questions describe the lab's baseline and must be re-checked if the lab is
   rebuilt. Timestamps are UTC as the history tool reports them.
 -->
@@ -16,8 +18,8 @@
     <answer>2026-12-13 00:57:00</answer>
   </qa_pair>
   <qa_pair>
-    <question>Counting only revisions whose author is the console itself (shown as "(root)" with no source address), how many were saved strictly after the factory-default configuration revision and strictly before the revision that created the project's API user account? Answer with a number.</question>
-    <answer>9</answer>
+    <question>Counting only revisions whose author is the console itself (shown as "(root)" with no source address), how many were saved at or after 2026-12-12 19:20:00 UTC and strictly before the revision that created the project's API user account? Answer with a number.</question>
+    <answer>6</answer>
   </qa_pair>
   <qa_pair>
     <question>On 2026-12-13 (UTC), how many firewall filter rules were deleted through the API? Deleting port-forward (destination NAT) rules does not count. Answer with a number.</question>

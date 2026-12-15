@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 
 import httpx
 import loglines as lines
@@ -821,8 +822,9 @@ def test_ids_alert_summary_counts_and_pages(use_api, monkeypatch):
     def handler(r):
         body = json.loads(r.content)
         pages.append(body["current"])
-        data = [ids_row(), ids_row(src_ip="10.0.0.5"), ids_row(alert="Other", alert_sid=5, alert_action="blocked"),
-                ids_row(), ids_row()]
+        data = [ids_row(flow_id=1), ids_row(flow_id=2, src_ip="10.0.0.5"),
+                ids_row(flow_id=3, alert="Other", alert_sid=5, alert_action="blocked"), ids_row(flow_id=4),
+                ids_row(flow_id=5)]
         start = (body["current"] - 1) * body["rowCount"]
         counted = min(5, start + body["rowCount"] + 1)  # the firewall stops counting one past the page
         return httpx.Response(200, json={"total": counted, "rows": data[start:start + body["rowCount"]]})
@@ -838,7 +840,7 @@ def test_ids_alert_summary_counts_and_pages(use_api, monkeypatch):
 
 
 def test_ids_alert_summary_truncates_at_max_rows(use_api, monkeypatch):
-    use_api(lambda r: httpx.Response(200, json={"total": 50, "rows": [ids_row() for _ in range(3)]}))
+    use_api(lambda r: httpx.Response(200, json={"total": 50, "rows": [ids_row(flow_id=n) for n in range(3)]}))
     out = server.opn_ids_alert_summary(max_rows=3, top_n=1)
     assert (out["alerts_read"], out["status"]) == (3, "truncated")
 
@@ -956,3 +958,115 @@ def test_ids_policies_empty_and_403(use_api):
     use_api(lambda r: httpx.Response(403, json={}))
     with pytest.raises(ac.ApiError, match="403"):
         server.opn_ids_policies()
+
+
+# --- IDS alert summary: time window and duplicate handling ---
+
+NOW = 1_797_000_000.0  # 2026-12-11T14:40:00Z
+
+
+def stamp(seconds_ago):
+    return datetime.fromtimestamp(NOW - seconds_ago, UTC).strftime("%Y-%m-%dT%H:%M:%S.000000+0000")
+
+
+def alert_log(ages, size_cap=None):
+    """A mocked alert log, newest first: one row per age in seconds; emulates the capped count."""
+    rows = [ids_row(flow_id=n + 1, timestamp=stamp(age)) for n, age in enumerate(ages)]
+    pages = []
+
+    def handler(r):
+        body = json.loads(r.content)
+        pages.append(body["current"])
+        start = (body["current"] - 1) * body["rowCount"]
+        return httpx.Response(200, json={"total": min(len(rows), start + body["rowCount"] + 1),
+                                         "rows": rows[start:start + body["rowCount"]]})
+
+    return handler, pages
+
+
+@pytest.fixture
+def at_now(monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: NOW)
+
+
+def test_alert_summary_window_stops_at_the_cutoff(use_api, monkeypatch, at_now):
+    monkeypatch.setattr(server, "_IDS_PAGE", 2)
+    handler, pages = alert_log([60, 600, 3000, 3700, 7200, 9000])  # the 3rd page starts after the cutoff
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=100, since_hours=1)
+    assert out["alerts_read"] == 3 and out["status"] == "complete"
+    assert pages == [1, 2]
+    assert out["window"] == {"since_hours": 1, "since": "2026-12-11T13:40:00Z"}
+    assert out["newest"] == stamp(60) and out["oldest"] == stamp(3000)
+
+
+def test_alert_summary_window_truncates_when_the_budget_runs_out_first(use_api, at_now):
+    handler, _ = alert_log([10, 20, 30, 40, 50])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=3, since_hours=1)
+    assert (out["alerts_read"], out["status"]) == (3, "truncated")
+
+
+def test_alert_summary_window_reaching_the_end_of_the_log_is_complete(use_api, at_now):
+    handler, _ = alert_log([10, 20, 30])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=100, since_hours=24)
+    assert (out["alerts_read"], out["status"]) == (3, "complete")
+
+
+def test_alert_summary_window_with_no_alerts_in_range(use_api, at_now):
+    handler, _ = alert_log([7200, 9000])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(since_hours=1)
+    assert (out["alerts_read"], out["status"], out["newest"], out["oldest"]) == (0, "complete", "", "")
+    assert out["top_signatures"] == []
+
+
+def test_alert_summary_unparseable_or_naive_times_do_not_stop_the_read(use_api, at_now):
+    rows = [ids_row(flow_id=1, timestamp="garbage"), ids_row(flow_id=2, timestamp="2026-12-11T14:39:00"),
+            ids_row(flow_id=3, timestamp=stamp(7200))]
+    use_api(lambda r: httpx.Response(200, json={"total": 3, "rows": rows}))
+    out = server.opn_ids_alert_summary(since_hours=1)
+    assert out["alerts_read"] == 2 and out["status"] == "complete"  # naive time counts as UTC (inside the window)
+
+
+def test_alert_summary_without_window_has_no_window_key(use_api):
+    handler, _ = alert_log([10, 20])
+    use_api(handler)
+    out = server.opn_ids_alert_summary()
+    assert "window" not in out and out["alerts_read"] == 2 and out["status"] == "complete"
+
+
+def test_alert_summary_counts_an_alert_once_when_a_busy_log_shifts_pages(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_IDS_PAGE", 2)
+    a, b, c, d = (ids_row(flow_id=n, timestamp=stamp(n)) for n in (1, 2, 3, 4))
+    served = {1: [a, b], 2: [b, c], 3: [d]}  # page 2 repeats b: a new alert pushed it down
+
+    def handler(r):
+        body = json.loads(r.content)
+        return httpx.Response(200, json={"total": 99, "rows": served.get(body["current"], [])})
+
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=10)
+    assert out["alerts_read"] == 4 and out["duplicates_skipped"] == 1 and out["status"] == "complete"
+
+
+def test_alert_summary_short_last_page_is_not_complete_when_rows_were_left_unread(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_IDS_PAGE", 4)
+    rows = [ids_row(flow_id=n, timestamp=stamp(n)) for n in range(1, 7)]  # pages of 4 and 2
+
+    def handler(r):
+        body = json.loads(r.content)
+        start = (body["current"] - 1) * body["rowCount"]
+        return httpx.Response(200, json={"total": 99, "rows": rows[start:start + body["rowCount"]]})
+
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=5)  # page size 4: stops mid-way through the second, short page
+    assert (out["alerts_read"], out["status"]) == (5, "truncated")
+
+
+@pytest.mark.parametrize("hours", [0, 8761, -1])
+def test_alert_summary_rejects_bad_window(use_api, hours):
+    use_api(lambda r: httpx.Response(200, json={"total": 0, "rows": []}))
+    with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
+        server.opn_ids_alert_summary(since_hours=hours)

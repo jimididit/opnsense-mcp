@@ -315,10 +315,26 @@ def _shape(data: Any) -> dict[str, Any]:
     return out
 
 
-async def _run(tool: str, args: dict[str, Any]) -> Any:
+async def _run(tool: str, args: dict[str, Any], auto_accept: bool = False) -> Any:
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool, args)
-        return result.structured_content if result.structured_content is not None else result.data
+        out = result.structured_content if result.structured_content is not None else result.data
+    if not auto_accept:
+        return out
+    # Lab harness only: plans live in this process, so a plan can only be applied by the same run. A client that
+    # answers the approval request itself stands in for the human; the real human path is the interactive Claude Code
+    # acceptance run (docs/HANDOFF.md, Phase 5c).
+    if tool != "opn_plan_alias_entry" or not isinstance(out, dict) or "plan_id" not in out:
+        raise SystemExit("--auto-accept-elicitation applies to opn_plan_alias_entry only")
+    print(json.dumps({"plan": out}, indent=2, default=str))
+
+    async def accept(message: str, response_type: Any, params: Any, context: Any) -> Any:
+        print(f"approval asked: {message}")
+        return {} if response_type is None else response_type()
+
+    async with Client(server.mcp, elicitation_handler=accept) as client:
+        applied = await client.call_tool("opn_apply_plan", {"plan_id": out["plan_id"]})
+        return applied.structured_content if applied.structured_content is not None else applied.data
 
 
 def main() -> int:
@@ -330,6 +346,9 @@ def main() -> int:
                         help="tool input, or JSON body with --endpoint; repeatable; JSON values are parsed")
     parser.add_argument("--suffix", help="path suffix for --endpoint (for example a host id)")
     parser.add_argument("--env", type=Path, default=REPO_ROOT / ".env", help="path to the .env file")
+    parser.add_argument("--auto-accept-elicitation", action="store_true",
+                        help="with opn_plan_alias_entry: also apply the plan, answering the approval request "
+                             "with Accept (lab harness stand-in for the human)")
     ns = parser.parse_args()
     if bool(ns.tool) == bool(ns.endpoint):
         parser.error("give either a tool name or --endpoint NAME")
@@ -345,7 +364,8 @@ def main() -> int:
         print(f"refusing: OPNSENSE_URL host is not the lab VM ({LAB_HOST})", file=sys.stderr)
         return 2
     print(f"target: {config.url}  verify_tls: {config.verify is not False}  writes: {config.allow_writes}  "
-          f"probes: {config.allow_probes} (allowed networks: {len(config.probe_allow)})")
+          f"probes: {config.allow_probes} (allowed networks: {len(config.probe_allow)})  "
+          f"write scopes: {list(config.write_scopes)}")
 
     server._api = OPNsenseAPI(config)
     try:
@@ -360,7 +380,7 @@ def main() -> int:
             else:
                 out = _shape(server._api.call(ns.endpoint, suffix=ns.suffix, json=call_args or None))
         else:
-            out = asyncio.run(_run(ns.tool, call_args))
+            out = asyncio.run(_run(ns.tool, call_args, ns.auto_accept_elicitation))
     except Exception as exc:
         print(f"ERROR {type(exc).__name__}: {exc}")
         return 1

@@ -27,7 +27,7 @@ def test_secrets_not_in_repr():
 
 
 def test_writes_off_by_default(monkeypatch):
-    monkeypatch.setitem(ac.ENDPOINTS, "w", ac.Endpoint("firewall/filter/add_rule", "POST", True))
+    monkeypatch.setitem(ac.ENDPOINTS, "w", ac.Endpoint("firewall/filter/add_rule", "POST", True, scope="alias_entries"))
     a = api(lambda r: httpx.Response(200, json={}))
     with pytest.raises(ac.WritesDisabled):
         a.call("w")

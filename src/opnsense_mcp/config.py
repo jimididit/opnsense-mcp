@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,42 @@ class Config:
     allow_probes: bool = False
     # CIDRs a probe may target. Empty means nothing may be probed.
     probe_allow: tuple[str, ...] = ()
+    # Config writes (docs/HANDOFF.md, Phase 5), all closed by default: writes need OPNSENSE_ALLOW_WRITES, a listed
+    # scope, a listed API host and their own API key (the read key never carries write rights).
+    write_api_key: str = field(default="", repr=False)
+    write_api_secret: str = field(default="", repr=False)
+    write_scopes: tuple[str, ...] = ()
+    write_hosts: tuple[str, ...] = ()
+
+
+WRITE_SCOPES = frozenset({"alias_entries"})
+_HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
+
+
+def parse_write_scopes(raw: str) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item not in WRITE_SCOPES:
+            raise ConfigError("OPNSENSE_WRITE_SCOPES holds an unknown scope")
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def parse_write_hosts(raw: str) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in raw.split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        if not _HOST_RE.fullmatch(item):
+            raise ConfigError("OPNSENSE_WRITE_HOSTS holds an entry that is not a host name or address")
+        if item not in out:
+            out.append(item)
+    return tuple(out)
 
 
 # Widest network a probe allowlist may contain: a typo such as 0.0.0.0/0 must not open every target.
@@ -104,6 +141,11 @@ def load_config(
     else:
         verify = _truthy(env.get("OPNSENSE_VERIFY_SSL"), True)
 
+    write_key = env.get("OPNSENSE_WRITE_API_KEY", "").strip()
+    write_secret = env.get("OPNSENSE_WRITE_API_SECRET", "").strip()
+    if bool(write_key) != bool(write_secret):
+        raise ConfigError("OPNSENSE_WRITE_API_KEY and OPNSENSE_WRITE_API_SECRET must be set together")
+
     return Config(
         url=url,
         api_key=key,
@@ -113,4 +155,8 @@ def load_config(
         allow_sensitive=_truthy(env.get("OPNSENSE_ALLOW_SENSITIVE"), False),
         allow_probes=_truthy(env.get("OPNSENSE_ALLOW_PROBES"), False),
         probe_allow=parse_probe_allow(env.get("OPNSENSE_PROBE_ALLOW", "")),
+        write_api_key=write_key,
+        write_api_secret=write_secret,
+        write_scopes=parse_write_scopes(env.get("OPNSENSE_WRITE_SCOPES", "")),
+        write_hosts=parse_write_hosts(env.get("OPNSENSE_WRITE_HOSTS", "")),
     )

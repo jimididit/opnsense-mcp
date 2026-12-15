@@ -11,6 +11,9 @@ Rules enforced on every request:
      (empty by default), a total budget, one probe in flight and a minimum spacing.
   6. Raw (non-JSON) responses exist only for endpoints registered raw=True, through call_raw(), with a
      size cap, a content-type check and a body that never appears in repr, str or error messages.
+  7. Config writes (Phase 5, approved design in docs/HANDOFF.md) exist only as write=True endpoints with a scope and run
+     only through OPNsenseAPI.write(): OPNSENSE_ALLOW_WRITES, a listed scope, a listed API host, the separate write
+     API key, a fixed request body built here, a budget and one write in flight. call() and call_raw() refuse them.
 
 Target release: OPNsense 26.7.x (snake_case endpoints, no savepoint API).
 """
@@ -27,7 +30,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -45,6 +48,8 @@ BLOCKED_PATTERNS = [
     re.compile(r"^(auth|core/user)/"),
     re.compile(r"^diagnostics/log/[^/]+/[^/]+/clear"),  # never wipe logs (evidence)
     re.compile(r"^firewall/migration/flush", re.IGNORECASE),  # deletes all legacy rules / legacy outbound NAT
+    # The privilege that allows alias entry add/delete also allows emptying a whole table: never reachable.
+    re.compile(r"^firewall/alias_util/flush", re.IGNORECASE),
     # Suricata: the one privilege "Services: Intrusion Detection" also allows these, so they are blocked here.
     # Controller actions are camelCase (dropAlertLog); the doc names use underscores: match both.
     re.compile(r"^ids/service/(start|stop|restart|reconfigure|reload_?rules|update_?rules|drop_?alert_?log)",
@@ -73,6 +78,10 @@ class ProbeRefused(ApiError):
     """A probe was refused by the target policy or the budget. The message names the rule, never a secret."""
 
 
+class WriteRefused(ApiError):
+    """A write was refused by a gate, the input policy or the budget. The message names the rule, never a secret."""
+
+
 @dataclass(frozen=True)
 class Endpoint:
     path: str
@@ -85,10 +94,16 @@ class Endpoint:
     raw: bool = False
     max_bytes: int = 0
     suffixes: frozenset[str] = frozenset()  # the only suffixes a raw endpoint accepts
+    # A write endpoint carries the scope that OPNSENSE_WRITE_SCOPES must list; no other endpoint has one.
+    scope: str = ""
 
     def __post_init__(self) -> None:
         if self.probe and (self.write or self.raw):
             raise ValueError("a probe endpoint is neither a write endpoint nor a raw endpoint")
+        if self.write and (not self.scope or self.raw):
+            raise ValueError("a write endpoint needs a scope and cannot be a raw endpoint")
+        if self.scope and not self.write:
+            raise ValueError("only a write endpoint has a scope")
         if self.raw and (self.method != "GET" or self.write or self.max_bytes <= 0 or not self.suffixes):
             raise ValueError("a raw endpoint must be a GET, not a write, with a size cap and fixed suffixes")
 
@@ -124,6 +139,10 @@ ENDPOINTS: dict[str, Endpoint] = {
     "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
     # The newest saved config.xml (raw XML). Read only through call_raw and parsed in memory; never returned.
     "config_download": Endpoint("core/backup/download", raw=True, max_bytes=5_000_000, suffixes=frozenset({"this"})),
+    # Writes (scope alias_entries): add or delete ONE address of a host or network alias, through OPNsenseAPI.write()
+    # only. Privilege "Diagnostics: PF Table IP addresses" (page-diagnostics-tables). alias_util/flush is blocked.
+    "alias_entry_add": Endpoint("firewall/alias_util/add", method="POST", write=True, scope="alias_entries"),
+    "alias_entry_delete": Endpoint("firewall/alias_util/delete", method="POST", write=True, scope="alias_entries"),
 }
 
 
@@ -181,6 +200,36 @@ def _header_filename(disposition: str) -> str:
     return name if _SAFE_FILENAME_RE.fullmatch(name) else ""
 
 
+WRITE_BUDGET = 5  # applied writes per server process (refused ones do not count)
+_ALIAS_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+_ADDRESS_TEXT_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?")
+_WRITE_MIN_PREFIX = {4: 16, 6: 48}  # widest network an alias entry may be: a typo must not match everything
+_write_audit = logging.getLogger("opnsense_mcp.write")
+
+
+def check_alias_address(address: str) -> str:
+    """The canonical text of one alias entry (an address or a network), or WriteRefused. Host bits must be zero in a
+    network; loopback, multicast, unspecified, link-local and cloud metadata addresses are refused; a network must be
+    /16 or narrower (IPv4) or /48 or narrower (IPv6)."""
+    if not isinstance(address, str) or not _ADDRESS_TEXT_RE.fullmatch(address):
+        raise WriteRefused("address must be an IP address or a network in CIDR form (no host names)")
+    try:
+        net = ipaddress.ip_network(address, strict=True)
+    except ValueError:
+        raise WriteRefused("address is not a valid address or network (host bits must be zero in a network)") from None
+    if net.version == 6 and isinstance(net.network_address, ipaddress.IPv6Address) and net.network_address.ipv4_mapped:
+        raise WriteRefused("IPv4-mapped IPv6 addresses are not accepted")
+    first = net.network_address
+    if first.is_loopback or first.is_multicast or first.is_unspecified or first.is_link_local:
+        raise WriteRefused("address is loopback, multicast, unspecified or link-local")
+    if any(net.version == bad.version and net.overlaps(bad) for bad in _PROBE_NEVER):
+        raise WriteRefused("address is a cloud metadata address")
+    if net.prefixlen < _WRITE_MIN_PREFIX[net.version]:
+        raise WriteRefused(
+            f"network is wider than /{_WRITE_MIN_PREFIX[net.version]} (IPv{net.version}): too broad for one entry")
+    return str(net.network_address) if net.prefixlen == net.max_prefixlen and "/" not in address else str(net)
+
+
 PROBE_KINDS = frozenset({"ping", "traceroute"})
 PROBE_BUDGET = 20  # probes per server process (failed ones count)
 PROBE_MIN_SPACING = 2.0  # seconds between the start of two probes
@@ -222,6 +271,16 @@ class OPNsenseAPI:
         self._allow_writes = config.allow_writes
         self._allow_probes = config.allow_probes
         self._probe_allow = config.probe_allow
+        self._write_scopes = config.write_scopes
+        self._write_hosts = config.write_hosts
+        self._write_key = (config.write_api_key, config.write_api_secret)
+        self._host = (urlsplit(config.url).hostname or "").lower()
+        self._verify = config.verify
+        self._base_url = config.url + "/"
+        self._transport = transport
+        self._write_client: httpx.Client | None = None  # built on the first write, never for reads
+        self._write_lock = threading.Lock()  # held for the whole write: one in flight
+        self._writes_used = 0
         self._probe_lock = threading.Lock()  # held for the whole probe: one in flight
         self._probes_used = 0
         self._last_probe = float("-inf")
@@ -237,6 +296,8 @@ class OPNsenseAPI:
 
     def close(self) -> None:
         self._client.close()
+        if self._write_client is not None:
+            self._write_client.close()
 
     def call(
         self,
@@ -251,8 +312,10 @@ class OPNsenseAPI:
             raise BlockedEndpoint(f"endpoint {name} is a probe endpoint: it runs only through probe_slot")
         if ep.raw:
             raise BlockedEndpoint(f"endpoint {name} returns a raw body: use call_raw")
-        if ep.write and not self._allow_writes:
-            raise WritesDisabled("writes are disabled (OPNSENSE_ALLOW_WRITES is not true)")
+        if ep.write:
+            if not self._allow_writes:
+                raise WritesDisabled("writes are disabled (OPNSENSE_ALLOW_WRITES is not true)")
+            raise BlockedEndpoint(f"endpoint {name} is a write endpoint: it runs only through write()")
         path = ep.path
         if suffix is not None:
             if not _SUFFIX_RE.fullmatch(suffix) or suffix in {".", ".."}:
@@ -260,13 +323,18 @@ class OPNsenseAPI:
             path = f"{path}/{suffix}"
         return self._send(ep.method, check_path(path), json)
 
-    def _send(self, method: str, path: str, json: dict[str, Any] | None, timeout: float | None = None) -> Any:
-        """One JSON request. `path` has already passed check_path. `timeout` overrides the default (probes only)."""
+    def _send(
+        self, method: str, path: str, json: dict[str, Any] | None, timeout: float | None = None,
+        client: httpx.Client | None = None,
+    ) -> Any:
+        """One JSON request. `path` has already passed check_path. `timeout` overrides the default (probes only).
+        `client` is the write client for write(); every other caller uses the read client."""
+        use = client or self._client
         try:
             if timeout is None:
-                resp = self._client.request(method, path, json=json)
+                resp = use.request(method, path, json=json)
             else:
-                resp = self._client.request(method, path, json=json, timeout=timeout)
+                resp = use.request(method, path, json=json, timeout=timeout)
         except httpx.HTTPError as exc:
             raise ApiError(f"request failed: {type(exc).__name__}") from None
         if resp.status_code in (401, 403):
@@ -340,6 +408,70 @@ class OPNsenseAPI:
             raise
         finally:
             _audit.warning("probe kind=%s target=%s outcome=%s", clean_text(kind, 12), clean_text(target, 45), outcome)
+
+    def write(self, name: str, alias: str, address: str) -> dict[str, str]:
+        """Add or delete ONE address of a host or network alias (endpoints alias_entry_add / alias_entry_delete). The
+        only way a registered write endpoint can run. Checks, in order: OPNSENSE_ALLOW_WRITES, the endpoint and its
+        scope, the API host, the write API key, the alias name, the address policy, the budget and one-in-flight. The
+        request body is built here from the checked address. Returns {"status": "done"} or raises. One audit line."""
+        outcome = "refused"
+        shown = clean_text(address, 50) if isinstance(address, str) else "?"
+        try:
+            ep = self.check_write_gates(name)
+            if not isinstance(alias, str) or not _ALIAS_NAME_RE.fullmatch(alias):
+                raise WriteRefused("alias name is not valid")
+            canonical = check_alias_address(address)
+            if not self._write_lock.acquire(blocking=False):
+                raise WriteRefused("another write is still running")
+            try:
+                if self._writes_used >= WRITE_BUDGET:
+                    raise WriteRefused(f"write budget of {WRITE_BUDGET} for this server run is used up")
+                self._writes_used += 1
+                outcome = "error"
+                result = self._send(ep.method, check_path(f"{ep.path}/{alias}"), {"address": canonical},
+                                    client=self._get_write_client())
+            finally:
+                self._write_lock.release()
+            if not isinstance(result, dict) or result.get("status") != "done":
+                status = clean_text(str(result.get("status", "")) if isinstance(result, dict) else "", 40)
+                raise ApiError(f"the firewall did not apply the change (status: {status or 'none'})")
+            outcome = "ok"
+            return {"status": "done"}
+        except WritesDisabled:
+            outcome = "disabled"
+            raise
+        finally:
+            _write_audit.warning("write endpoint=%s alias=%s address=%s outcome=%s", clean_text(str(name), 24),
+                                 clean_text(str(alias), 32), shown, outcome)
+
+    def check_write_gates(self, name: str) -> Endpoint:
+        """The gates every write passes before anything is sent: OPNSENSE_ALLOW_WRITES, the write endpoint and its
+        scope, the API host, the write API key. Returns the endpoint, or raises. Sends nothing (the plan tool uses it
+        to refuse early, before a human is asked)."""
+        ep = ENDPOINTS.get(name)
+        if ep is None or not ep.write:
+            raise BlockedEndpoint(f"{name} is not a write endpoint")
+        if not self._allow_writes:
+            raise WritesDisabled("writes are disabled (OPNSENSE_ALLOW_WRITES is not true)")
+        if ep.scope not in self._write_scopes:
+            raise WriteRefused(f"scope {ep.scope} is not listed in OPNSENSE_WRITE_SCOPES")
+        if self._host not in self._write_hosts:
+            raise WriteRefused("this firewall's address is not listed in OPNSENSE_WRITE_HOSTS")
+        if not all(self._write_key):
+            raise WriteRefused("no write API key is configured (OPNSENSE_WRITE_API_KEY and _SECRET)")
+        return ep
+
+    def _get_write_client(self) -> httpx.Client:
+        if self._write_client is None:
+            self._write_client = httpx.Client(
+                base_url=self._base_url,
+                auth=self._write_key,
+                verify=self._verify,
+                follow_redirects=False,
+                timeout=httpx.Timeout(15.0),
+                transport=self._transport,
+            )
+        return self._write_client
 
     def _ping_remove(self, job: str) -> str:
         """Remove a ping job. Returns "" when it is gone, otherwise the reason of the last failure (cleaned)."""

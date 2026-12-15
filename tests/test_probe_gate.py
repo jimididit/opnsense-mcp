@@ -44,7 +44,7 @@ def test_allow_writes_does_not_enable_probes():
 
 
 def test_probes_on_does_not_enable_writes(monkeypatch):
-    monkeypatch.setitem(ac.ENDPOINTS, "w", ac.Endpoint("firewall/filter/add_rule", "POST", True))
+    monkeypatch.setitem(ac.ENDPOINTS, "w", ac.Endpoint("firewall/filter/add_rule", "POST", True, scope="alias_entries"))
     with pytest.raises(ac.WritesDisabled):
         api().call("w")
 

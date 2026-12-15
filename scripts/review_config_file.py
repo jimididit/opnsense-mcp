@@ -2,6 +2,10 @@
 
 Usage: uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML [--max-findings 200]
        uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML --shape
+       uv run python scripts/review_config_file.py PATH_TO_CONFIG_XML --access [--privilege page-services-ids]
+
+--access prints the groups, users and privileges (the opn_access_review output, no passwords, keys or seeds);
+--privilege keeps only the groups and users that hold that privilege.
 
 --shape prints only the NAMES of elements (a tree with repeat counts), never any text, attribute or value. It is
 used to see which settings exist in a config before a check is written.
@@ -19,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from opnsense_mcp import configscan
+from opnsense_mcp import access, configscan
 
 MAX_BYTES = 5_000_000
 # Top-level elements shown by --shape, with how many levels of element names to show below them.
@@ -58,14 +62,21 @@ def main() -> int:
     parser.add_argument("path", type=Path)
     parser.add_argument("--max-findings", type=int, default=200)
     parser.add_argument("--shape", action="store_true", help="print element names only, no values")
+    parser.add_argument("--access", action="store_true", help="print groups, users and privileges")
+    parser.add_argument("--privilege", default="", help="with --access: only holders of this privilege")
     ns = parser.parse_args()
     if not ns.path.is_file() or ns.path.stat().st_size > MAX_BYTES:
         print("ERROR: not a file, or larger than 5 MB", file=sys.stderr)
         return 2
     text = ns.path.read_text(encoding="utf-8", errors="strict")
     try:
-        result = _shape(text) if ns.shape else configscan.review(text, max_findings=ns.max_findings)
-    except configscan.ConfigScanError as exc:
+        if ns.shape:
+            result = _shape(text)
+        elif ns.access:
+            result = access.access_review(text, ns.privilege)
+        else:
+            result = configscan.review(text, max_findings=ns.max_findings)
+    except (configscan.ConfigScanError, ValueError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))

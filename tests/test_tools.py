@@ -765,7 +765,7 @@ def test_every_tool_is_declared_read_only_and_schemas_show_limits():
             return await client.list_tools()
 
     tools = {t.name: t for t in asyncio.run(fetch())}
-    assert len(tools) == 23
+    assert len(tools) == 24
     probes = {"opn_ping", "opn_traceroute"}  # active probes: checked in tests/test_probe_gate.py
     for tool in (t for t in tools.values() if t.name not in probes):
         a = tool.annotations
@@ -800,6 +800,31 @@ def test_config_review_end_to_end_returns_findings_not_config(use_api):
                              "download_is_newest_saved_revision": True}
     assert out["findings"][0]["severity"] == "medium" and out["coverage"]["rules_analysed"] == 1
     assert "TOPSECRET" not in str(out) and "<" not in str(out)
+
+
+def test_access_review_end_to_end_returns_inventory_not_config(use_api):
+    from test_access import LAB
+
+    use_api(_config_router(LAB))
+    out = server.opn_access_review()
+    assert out["source"]["download_is_newest_saved_revision"] is True
+    assert {u["name"] for u in out["users"]} == {"root", "mcp-lab"} and "TOPSECRET" not in str(out)
+    only = server.opn_access_review(privilege="page-services-ids", max_groups=5, max_users=5)
+    assert only["filter"]["privilege"] == "page-services-ids" and len(only["groups"]) == 2
+
+
+def test_access_review_errors_are_clean(use_api):
+    use_api(lambda r: httpx.Response(403))
+    with pytest.raises(ac.ApiError, match="403"):
+        server.opn_access_review()
+    use_api(_config_router("<opnsense><a>TOPSECRET</opnsense>"))
+    with pytest.raises(ac.ApiError, match="could not be parsed") as exc:
+        server.opn_access_review()
+    assert "TOPSECRET" not in str(exc.value)
+    use_api(_config_router("<?xml version='1.0'?><opnsense/>"))
+    for kw in ({"max_groups": 0}, {"max_users": 501}, {"max_users": True}, {"privilege": "a b"}):
+        with pytest.raises(ValueError):
+            server.opn_access_review(**kw)
 
 
 def test_config_review_flags_a_download_that_is_not_the_newest_revision(use_api):

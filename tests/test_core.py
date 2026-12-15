@@ -71,14 +71,17 @@ def test_ids_write_actions_are_blocked(path):
 @pytest.mark.parametrize("path", [
     "ids/service/status", "ids/service/query_alerts", "ids/service/get_alert_info", "ids/settings/get",
     "ids/settings/list_rulesets", "ids/settings/search_installed_rules", "ids/settings/get_rule_info",
+    "ids/settings/search_policy",
 ])
 def test_ids_read_actions_pass_the_blocklist(path):
     assert ac.check_path(path) == path
 
 
 def test_ids_endpoints_are_registered_read_only():
-    for name in ("ids_status", "ids_alerts"):
-        assert ac.ENDPOINTS[name].write is False and ac.ENDPOINTS[name].path.startswith("ids/")
+    for name in ("ids_status", "ids_alerts", "ids_rulesets", "ids_policies", "ids_installed_rules"):
+        ep = ac.ENDPOINTS[name]
+        assert ep.write is False and not ep.probe and ep.path.startswith("ids/")
+        assert ac.check_path(ep.path) == ep.path  # the blocklist lets every registered IDS read through
 
 
 def test_backup_read_endpoints_pass_the_blocklist():

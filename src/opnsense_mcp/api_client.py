@@ -109,6 +109,10 @@ ENDPOINTS: dict[str, Endpoint] = {
     # Suricata reads. query_alerts is a POST search, not a write. (get_alert_info needs an id suffix: 404 without.)
     "ids_status": Endpoint("ids/service/status"),  # lab-verified 2026-12-13
     "ids_alerts": Endpoint("ids/service/query_alerts", method="POST"),  # lab-verified 2026-12-13
+    # Rule sets, policies and installed rules (reads; the POSTs are searches). Unverified until probed on the lab.
+    "ids_rulesets": Endpoint("ids/settings/list_rulesets"),  # unverified
+    "ids_policies": Endpoint("ids/settings/search_policy", method="POST"),  # unverified
+    "ids_installed_rules": Endpoint("ids/settings/search_installed_rules", method="POST"),  # unverified
     # Probe endpoints (approved exception to "no write tools"): run only through OPNsenseAPI.probe(), never call().
     # Shapes from the source at commit 09a98cd and the owner's devtools capture 2026-12-14; lab-verified: pending.
     "ping_set": Endpoint("diagnostics/ping/set", method="POST", probe=True),

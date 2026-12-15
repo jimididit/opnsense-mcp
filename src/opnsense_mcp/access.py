@@ -187,7 +187,7 @@ def access_review(xml_text: str, privilege: str = "", max_groups: int = 100, max
             "sensitive_privileges_note": "The sensitive list is partial and unverified against the 26.7 ACL list; "
                                          "read `privileges` as well.",
             "source_networks_note": "Source Networks is the saved setting. Whether it applies to API key logins on "
-                                    "26.7 is not yet tested.",
+                                    "26.7 is confirmed on the lab: a call from an address outside it gets HTTP 403.",
             "api_key_note": "API keys are counted from child entries of each user's apikeys element; a count of 0 "
                             "is not proof.",
         },

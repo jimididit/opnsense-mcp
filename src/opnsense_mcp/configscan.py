@@ -261,6 +261,35 @@ class UserAccount:
 
 
 @dataclass(frozen=True)
+class IdsPolicy:
+    """One intrusion detection policy. Layout confirmed on the client backup 2026-12-14: `enabled`, `prio`, `action`
+    (a filter on the rules' current action; empty means no filter), `rulesets` (comma separated uuids of
+    `files/file` entries, not file names), `content` (metadata filters) and `new_action` (default, alert, drop,
+    disable). Only these fields and the cleaned description are read."""
+
+    description: str
+    enabled: bool
+    prio: int
+    new_action: str
+    action_filter: tuple[str, ...]
+    rulesets: tuple[str, ...]  # file names, resolved from the uuids
+    rulesets_unresolved: int
+    content_filters: int
+
+    def summary(self) -> dict[str, Any]:
+        return {"description": self.description, "enabled": self.enabled, "priority": self.prio,
+                "new_action": self.new_action, "applies_to_rules_with_action": list(self.action_filter),
+                "rulesets": list(self.rulesets[:_IDS_POLICY_RULESETS_SHOWN]),
+                "rulesets_count": len(self.rulesets), "rulesets_not_found": self.rulesets_unresolved,
+                "content_filters": self.content_filters}
+
+
+_IDS_POLICY_RULESETS_SHOWN = 30
+_IDS_OVERRIDES_MANY = 100  # OPNsense itself advises policies over per-rule changes beyond this
+_IDS_SID_RE = re.compile(r"[0-9]{1,10}")
+
+
+@dataclass(frozen=True)
 class IdsSettings:
     """Intrusion detection (Suricata) settings. Layout confirmed on the lab: `OPNsense/IDS/general` holds enabled,
     mode ("pcap" is IDS only; any other value inspects in line, so it can block), interfaces (comma separated) and
@@ -277,6 +306,14 @@ class IdsSettings:
     user_rules_enabled: int
     sequence: str = "0"
     origin: str = "ids"
+    policies: tuple[IdsPolicy, ...] = ()
+    overrides: int = 0  # per-rule changes (`rules/rule`)
+    overrides_disabled_sids: tuple[str, ...] = ()
+    overrides_drop: int = 0
+
+    @property
+    def drop_policies(self) -> tuple[IdsPolicy, ...]:
+        return tuple(p for p in self.policies if p.enabled and p.new_action == "drop")
 
     def summary(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "mode": "IDS only (detects, never blocks)" if self.mode == "pcap"
@@ -284,7 +321,11 @@ class IdsSettings:
                 "home_networks_set": self.homenet_set, "rulesets": self.rulesets,
                 "rulesets_enabled": self.rulesets_enabled, "user_rules_enabled": self.user_rules_enabled,
                 "ruleset_note": "Rule sets are counted from the config. An entry for a rule set that no longer "
-                                "exists upstream stays in the config, so the GUI can list fewer."}
+                                "exists upstream stays in the config, so the GUI can list fewer.",
+                "policies": [p.summary() for p in self.policies],
+                "rule_overrides": {"total": self.overrides, "set_to_drop": self.overrides_drop,
+                                   "disabled_sids": list(self.overrides_disabled_sids[:20]),
+                                   "disabled": len(self.overrides_disabled_sids)}}
 
 
 @dataclass(frozen=True)
@@ -555,6 +596,28 @@ def ids_settings(root: Element) -> IdsSettings:
     if general is None:
         return IdsSettings(False, False, "", (), False, 0, 0, 0)
     files = root.findall("OPNsense/IDS/files/file")
+    names = {(f.get("uuid") or ""): _text(f, "filename", 60) for f in files}
+    policies = []
+    for el in root.findall("OPNsense/IDS/policies/policy"):
+        uuids = [u.strip() for u in (el.findtext("rulesets") or "").split(",") if u.strip()]
+        found = [names[u] for u in uuids if names.get(u)]
+        prio = (el.findtext("prio") or "").strip()
+        policies.append(IdsPolicy(
+            description=_text(el, "description", 40),
+            enabled=_flag(el, "enabled"),
+            prio=int(prio) if prio.isdigit() and len(prio) <= 6 else 0,
+            new_action=_text(el, "new_action", 10),
+            action_filter=_interface_list(el, "action"),
+            rulesets=tuple(found),
+            rulesets_unresolved=len(uuids) - len(found),
+            content_filters=len([c for c in (el.findtext("content") or "").split(",") if c.strip()]),
+        ))
+    overrides = root.findall("OPNsense/IDS/rules/rule")
+    disabled = []
+    for r in overrides:
+        sid = (r.findtext("sid") or "").strip()
+        if not _flag(r, "enabled") and _IDS_SID_RE.fullmatch(sid):
+            disabled.append(sid)
     return IdsSettings(
         present=True,
         enabled=_flag(general, "enabled"),
@@ -565,6 +628,10 @@ def ids_settings(root: Element) -> IdsSettings:
         rulesets_enabled=sum(1 for f in files if _flag(f, "enabled")),
         user_rules_enabled=sum(1 for r in root.findall("OPNsense/IDS/userDefinedRules/rule")
                                if _flag(r, "enabled") and _text(r, "action", 10) != "pass"),
+        policies=tuple(policies),
+        overrides=len(overrides),
+        overrides_disabled_sids=tuple(disabled),
+        overrides_drop=sum(1 for r in overrides if _flag(r, "enabled") and _text(r, "action", 10) == "drop"),
     )
 
 
@@ -590,6 +657,21 @@ def check_ids_settings(ids: IdsSettings) -> list[Finding]:
         findings.append(Finding(
             "ids_homenet_empty", "low", "No home networks are set for intrusion detection, so rules that depend on "
             "inside and outside addresses cannot match correctly.", ids))
+    drops = ids.drop_policies
+    if ids.interfaces and ids.mode == "pcap" and (drops or ids.overrides_drop):
+        names = ", ".join(p.description or "(no description)" for p in drops) or "per-rule overrides"
+        findings.append(Finding(
+            "ids_drop_policy_detect_only", "info", "Drop is configured (" + names + ") but intrusion detection is in "
+            "IDS-only mode, which cannot block: those rules only raise alerts until the mode is changed to inline.",
+            ids))
+    if ids.interfaces and ids.mode != "pcap" and not drops and not ids.overrides_drop:
+        findings.append(Finding(
+            "ids_ips_no_drop", "low", "Intrusion detection runs inline but no enabled policy or rule override sets "
+            "the action to drop, so nothing is blocked.", ids))
+    if ids.overrides > _IDS_OVERRIDES_MANY:
+        findings.append(Finding(
+            "ids_rule_overrides_many", "info", f"{ids.overrides} individual rules are changed by hand. OPNsense "
+            "advises policies instead: each override adds to the size of config.xml.", ids))
     return findings
 
 

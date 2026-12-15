@@ -564,7 +564,9 @@ def opn_config_review(
     proof (see `coverage.accounts.api_key_note`).
     Intrusion detection (findings concern `ids`): whether Suricata is enabled, its mode (IDS only or inline), the
     interfaces it watches, whether home networks are set, and how many rule sets and user rules are enabled.
-    Rule set names and rule text are never read.
+    Policies are summarised (description, action, the rule sets each covers by file name, number of content
+    filters) and so are per-rule overrides (count, set-to-drop count, ids of disabled rules). A drop policy in
+    IDS-only mode is reported, because that mode cannot block. Rule text is never read.
     """
     _check_int("max_findings", max_findings, 1, 200)
     api = _get_api()

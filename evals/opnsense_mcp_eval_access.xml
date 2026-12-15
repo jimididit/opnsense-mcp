@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Fourth evaluation set for the opnsense-mcp server (anthropic-skills:mcp-builder, phase 4): who can do what on
+  the firewall. Ten read-only questions about groups, users and privileges (opn_access_review, opn_config_review),
+  some joined with the ARP table, the gateway list and the privilege that opens the configuration download.
+
+  Answers were computed from live lab output on 2026-12-15 (OPNsense 26.7.11p1) with opn_access_review,
+  opn_arp (ip filter) and opn_gateways.
+
+  Stability: the answers rest on the lab's account setup (users root and mcp-lab, groups admins and mcp-test, the
+  14 privileges of mcp-test, Source Networks 192.168.71.1/32, the stale member id 2001 in admins). Changing a
+  group, a user or a privilege on the lab changes them. The ARP question also needs the entry for 192.168.71.1 to
+  be in the table (it is refreshed by every API call from that host).
+-->
+<evaluation>
+  <qa_pair>
+    <question>The API user mcp-lab belongs to a group that restricts where its logins may come from. What is the Source Networks value of that group? Answer with the network exactly as the firewall lists it.</question>
+    <answer>192.168.71.1/32</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many privileges does the group that the API user mcp-lab belongs to hold? Answer with a number.</question>
+    <answer>14</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The administrators group lists a member id that matches no existing user (a deleted account). What is that member id? Answer with the number only.</question>
+    <answer>2001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many of the firewall's user accounts can open the intrusion detection pages (the privilege page-services-ids), either through a group, directly, or through the all-pages privilege? Answer with a number.</question>
+    <answer>2</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many of the privileges that the user mcp-lab holds begin with page-diagnostics-? Answer with a number.</question>
+    <answer>9</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many enabled users hold the all-pages privilege (full access) and have no OTP seed set? Answer with a number.</question>
+    <answer>1</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The group of the API user mcp-lab restricts logins to one host address. On which interface does the firewall see that host in its ARP table? Answer with the interface description (the name shown in the web interface, not the device name).</question>
+    <answer>LAN</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The group of the API user mcp-lab holds the privilege to read gateway status (page-system-gateways). Among the gateways the firewall lists, what is the name of the one that currently has an IPv4 address?</question>
+    <answer>WAN_DHCP</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Run a review of who can do what on this firewall. How many of its findings have severity low? Answer with a number.</question>
+    <answer>1</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which privilege (page id) held by the API user mcp-lab lets it download the saved configuration file? Answer with the page id.</question>
+    <answer>page-diagnostics-configurationhistory</answer>
+  </qa_pair>
+</evaluation>

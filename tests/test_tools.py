@@ -1051,6 +1051,33 @@ def test_ids_policies_empty_and_403(use_api):
         server.opn_ids_policies()
 
 
+def test_ids_alerts_compact_table_and_signature_index(use_api):
+    rows = [ids_row(flow_id=1), ids_row(flow_id=2, src_ip="10.0.0.5"),
+            ids_row(flow_id=3, alert="Other", alert_sid=5, alert_action="blocked"), ids_row(flow_id=4, alert="")]
+    use_api(lambda r: httpx.Response(200, json={"total": 4, "rows": rows}))
+    full = server.opn_ids_alerts(limit=10)
+    out = server.opn_ids_alerts(limit=10, compact=True)
+    assert out["columns"] == ["time", "action", "sid", "proto", "src", "src_port", "dest", "dest_port",
+                              "interface", "signature"]
+    assert out["signatures"] == ["MCP test alert", "Other"]
+    assert [r[-1] for r in out["rows"]] == [0, 0, 1, -1]
+    assert (out["returned"], out["more_available"]) == (4, False) and "alerts" not in out
+    first = full["alerts"][0]
+    assert dict(zip(out["columns"][:-1], out["rows"][0][:-1], strict=True)) == {
+        k: first[k] for k in out["columns"][:-1]}
+    assert out["signatures"][out["rows"][0][-1]] == first["signature"]
+    assert len(str(out)) < len(str(full))
+
+
+def test_ids_alerts_default_is_unchanged_by_the_compact_option(use_api):
+    use_api(lambda r: httpx.Response(200, json={"total": 1, "rows": [ids_row()]}))
+    out = server.opn_ids_alerts()
+    assert set(out) == {"returned", "more_available", "alerts"} and out["alerts"][0]["signature"] == "MCP test alert"
+    use_api(lambda r: httpx.Response(200, json={"total": 0, "rows": []}))
+    empty = server.opn_ids_alerts(compact=True)
+    assert empty["rows"] == [] and empty["signatures"] == []
+
+
 # --- IDS alert summary: time window and duplicate handling ---
 
 NOW = 1_797_000_000.0  # 2026-12-11T14:40:00Z

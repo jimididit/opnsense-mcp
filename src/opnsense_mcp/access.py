@@ -26,13 +26,21 @@ _MAX_LIST = 500
 _MATCH_SHOWN = 20
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
-# Substrings of page ids that grant more than reading, or reach identity, backups, power or the shell. PARTIAL BY
-# DESIGN and not yet confirmed against the 26.7 ACL list: a privilege that matches nothing here is reported as is,
-# never called safe.
+# Substrings of page ids that grant more than reading, or reach identity, backups, power, key material, traffic
+# capture, scheduled commands or the shell. Checked against the 26.7 privilege list (System > Access > Privileges,
+# 141 entries, 2026-12-15) but still a judgement call: a privilege that matches nothing here is reported as is, never
+# called safe. Page-level write privileges (rules, aliases, PF tables) are NOT listed: they are not admin escalation
+# and the write key uses them.
 SENSITIVE_MARKERS = (
-    "page-all", "usermanager", "groupmanager", "authservers", "backup", "configurationhistory", "defaults",
-    "halt", "reboot", "firmware", "command", "shell", "ssh", "page-system-advanced",
+    "page-all", "usermanager", "groupmanager", "authservers", "authentication", "backup", "configurationhistory",
+    "defaults", "halt", "reboot", "firmware", "command", "shell", "ssh", "page-system-advanced", "packetcapture",
+    "cron", "trust", "xmlrpc", "editkeys", "keypairs", "client-export", "snapshots", "wizard",
 )
+# Ids that contain a marker but are not sensitive: a user's own password change (authority "limited") and the HA
+# status page.
+NOT_SENSITIVE = frozenset({"page-system-usermanager-passwordmg", "page-status-habackup"})
+# Deny privilege: a holder cannot write the config. A mitigating fact, shown as such.
+_DENY_WRITE = "user-config-readonly"
 
 
 def _ids(text: str) -> list[str]:
@@ -63,7 +71,7 @@ def _networks(text: str) -> tuple[list[str], int]:
 
 
 def _sensitive(privileges: list[str]) -> list[str]:
-    return [p for p in privileges if any(marker in p for marker in SENSITIVE_MARKERS)]
+    return [p for p in privileges if p not in NOT_SENSITIVE and any(marker in p for marker in SENSITIVE_MARKERS)]
 
 
 def _finding(check: str, severity: str, text: str, kind: str, name: str) -> dict[str, Any]:
@@ -102,8 +110,14 @@ def access_review(
             "unknown_member_ids": [m for m in unknown if m.isdigit()][:20],
             "source_networks": nets, "full_access": _FULL_ACCESS in privs,
             "privileges": privs, "privilege_count": len(privs), "sensitive_privileges": _sensitive(privs),
+            "config_write_denied": _DENY_WRITE in privs,
         }
         groups.append(entry)
+        if entry["config_write_denied"]:
+            findings.append(_finding(
+                "config_write_denied", "info",
+                f"Group '{name}' holds '{_DENY_WRITE}' (System: Deny config write): its members cannot save "
+                "config changes. A mitigating setting; check that no other group of theirs lifts it.", "group", name))
         for m in member_ids:
             user_groups.setdefault(m, []).append(entry)
         if unknown:
@@ -142,6 +156,7 @@ def access_review(
             "effective_privileges": [_FULL_ACCESS] if full else effective, "full_access": full,
             "privilege_count": 1 if full else len(effective),
             "sensitive_privileges": [_FULL_ACCESS] if full else _sensitive(effective),
+            "config_write_denied": _DENY_WRITE in effective,
             "restricted_by_groups": restricting,
             "otp_seed_set": _set(u, "otp_seed"), "ssh_keys_set": _keys_set(u), "api_keys": api_keys,
         })
@@ -205,8 +220,8 @@ def access_review(
             "truncated": len(shown_groups) < len(groups) or len(shown_users) < len(users),
             "records_checked": holders,
             "not_analysed": ["authentication servers", "per-user preferences", "privileges of other config sections"],
-            "sensitive_privileges_note": "The sensitive list is partial and unverified against the 26.7 ACL list; "
-                                         "read `privileges` as well.",
+            "sensitive_privileges_note": "The sensitive list is a judgement call over the 26.7 ACL "
+                                         "list, not a safety proof; read `privileges` as well.",
             "source_networks_note": "Source Networks is the saved setting. Whether it applies to API key logins on "
                                     "26.7 is confirmed on the lab: a call from an address outside it gets HTTP 403.",
             "api_key_note": "API keys are counted from child entries of each user's apikeys element; a count of 0 "

@@ -166,3 +166,26 @@ def test_empty_config_and_bad_xml_fail_clean():
 def test_dtd_is_refused():
     with pytest.raises(configscan.ConfigScanError):
         access.access_review('<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "y">]><opnsense>&x;</opnsense>')
+
+
+def test_sensitive_list_covers_26_7_escalation_pages_and_skips_self_service_ones():
+    privs = ("page-diagnostics-authentication,page-diagnostics-packetcapture,page-system-cron,page-system-trust-cert,"
+             "page-xmlrpclib,page-vpn-ipsec-editkeys,page-vpn-ipsec-keypairs,page-vpn-openvpn-client-export,"
+             "page-snapshots,page-wizard-system,page-system-usermanager-passwordmg,page-status-habackup,"
+             "page-filter-api,page-firewall-alias-edit,page-diagnostics-tables")
+    out = access.access_review(cfg(group(1, "g", privs, "")))
+    assert by_name(out["groups"])["g"]["sensitive_privileges"] == [
+        "page-diagnostics-authentication", "page-diagnostics-packetcapture", "page-snapshots", "page-system-cron",
+        "page-system-trust-cert", "page-vpn-ipsec-editkeys", "page-vpn-ipsec-keypairs",
+        "page-vpn-openvpn-client-export", "page-wizard-system", "page-xmlrpclib",
+    ]
+
+
+def test_deny_config_write_is_a_mitigating_note_not_a_sensitive_privilege():
+    out = access.access_review(cfg(group(1, "ro", "user-config-readonly,page-status-services", "5"), user(5, "bob")))
+    assert by_name(out["groups"])["ro"]["config_write_denied"] is True
+    assert by_name(out["groups"])["ro"]["sensitive_privileges"] == []
+    assert by_name(out["users"])["bob"]["config_write_denied"] is True
+    assert ("config_write_denied", "ro") in checks(out)
+    plain = access.access_review(LAB)
+    assert not any(g["config_write_denied"] for g in plain["groups"])

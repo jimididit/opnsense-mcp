@@ -61,7 +61,7 @@ class Config:
     write_hosts: tuple[str, ...] = ()
 
 
-WRITE_SCOPES = frozenset({"alias_entries"})
+WRITE_SCOPES = frozenset({"alias_entries", "rule_toggle"})
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
 
 

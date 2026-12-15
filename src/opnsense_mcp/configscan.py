@@ -533,6 +533,15 @@ def check_wan_interface_blocking(interfaces: list[WanInterface]) -> list[Finding
     return findings
 
 
+def interface_names(root: Element) -> frozenset[str]:
+    """Identifiers of the configured interfaces (children of <interfaces>, e.g. wan, lan, opt1). The loopback is not
+    user-assigned and is left out. Interface groups and VPN pseudo-interfaces are not in this element."""
+    parent = root.find("interfaces")
+    if parent is None:
+        return frozenset()
+    return frozenset(clean_text(child.tag, 20) for child in parent if child.tag != "lo0")
+
+
 def _interface_list(parent: Element | None, tag: str) -> tuple[str, ...]:
     raw = parent.findtext(tag) if parent is not None else None
     return tuple(clean_text(i.strip(), 20) for i in (raw or "").split(",") if i.strip())

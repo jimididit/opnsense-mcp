@@ -324,8 +324,9 @@ async def _run(tool: str, args: dict[str, Any], auto_accept: bool = False) -> An
     # Lab harness only: plans live in this process, so a plan can only be applied by the same run. A client that
     # answers the approval request itself stands in for the human; the real human path is the interactive Claude Code
     # acceptance run (docs/HANDOFF.md, Phase 5c).
-    if tool != "opn_plan_alias_entry" or not isinstance(out, dict) or "plan_id" not in out:
-        raise SystemExit("--auto-accept-elicitation applies to opn_plan_alias_entry only")
+    planners = ("opn_plan_alias_entry", "opn_plan_rule_toggle")
+    if tool not in planners or not isinstance(out, dict) or "plan_id" not in out:
+        raise SystemExit("--auto-accept-elicitation applies to opn_plan_alias_entry and opn_plan_rule_toggle only")
     print(json.dumps({"plan": out}, indent=2, default=str))
 
     async def accept(message: str, response_type: Any, params: Any, context: Any) -> Any:
@@ -347,8 +348,8 @@ def main() -> int:
     parser.add_argument("--suffix", help="path suffix for --endpoint (for example a host id)")
     parser.add_argument("--env", type=Path, default=REPO_ROOT / ".env", help="path to the .env file")
     parser.add_argument("--auto-accept-elicitation", action="store_true",
-                        help="with opn_plan_alias_entry: also apply the plan, answering the approval request "
-                             "with Accept (lab harness stand-in for the human)")
+                        help="with opn_plan_alias_entry or opn_plan_rule_toggle: also apply the plan, answering "
+                             "the approval request with Accept (lab harness stand-in for the human)")
     ns = parser.parse_args()
     if bool(ns.tool) == bool(ns.endpoint):
         parser.error("give either a tool name or --endpoint NAME")

@@ -187,8 +187,10 @@ def test_alias_flush_is_blocked_and_not_registered():
 
 def test_every_write_endpoint_is_scoped_and_only_write_endpoints_have_a_scope():
     writes = {n: ep for n, ep in ac.ENDPOINTS.items() if ep.write}
-    assert set(writes) == {"alias_entry_add", "alias_entry_delete"}
-    assert all(ep.scope == "alias_entries" and ep.method == "POST" for ep in writes.values())
+    assert set(writes) == {"alias_entry_add", "alias_entry_delete", "rule_toggle", "rule_apply"}
+    assert all(ep.method == "POST" for ep in writes.values())
+    assert {n for n, ep in writes.items() if ep.scope == "alias_entries"} == {"alias_entry_add", "alias_entry_delete"}
+    assert {n for n, ep in writes.items() if ep.scope == "rule_toggle"} == {"rule_toggle", "rule_apply"}
     assert all(not ep.scope for ep in ac.ENDPOINTS.values() if not ep.write)
 
 

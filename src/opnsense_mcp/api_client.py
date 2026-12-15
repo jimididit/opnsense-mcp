@@ -143,6 +143,11 @@ ENDPOINTS: dict[str, Endpoint] = {
     # only. Privilege "Diagnostics: PF Table IP addresses" (page-diagnostics-tables). alias_util/flush is blocked.
     "alias_entry_add": Endpoint("firewall/alias_util/add", method="POST", write=True, scope="alias_entries"),
     "alias_entry_delete": Endpoint("firewall/alias_util/delete", method="POST", write=True, scope="alias_entries"),
+    # Writes (scope rule_toggle): enable or disable ONE MVC rule, then make it live, through
+    # OPNsenseAPI.write_rule_toggle() only. Privilege "Firewall: Rules" (page-filter-api), which is wide: the gate is
+    # the protection. rule_apply never runs alone.
+    "rule_toggle": Endpoint("firewall/filter/toggle_rule", method="POST", write=True, scope="rule_toggle"),
+    "rule_apply": Endpoint("firewall/filter/apply", method="POST", write=True, scope="rule_toggle"),
 }
 
 
@@ -202,6 +207,7 @@ def _header_filename(disposition: str) -> str:
 
 WRITE_BUDGET = 5  # applied writes per server process (refused ones do not count)
 _ALIAS_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+RULE_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _ADDRESS_TEXT_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?")
 _WRITE_MIN_PREFIX = {4: 16, 6: 48}  # widest network an alias entry may be: a typo must not match everything
 _write_audit = logging.getLogger("opnsense_mcp.write")
@@ -418,20 +424,15 @@ class OPNsenseAPI:
         shown = clean_text(address, 50) if isinstance(address, str) else "?"
         try:
             ep = self.check_write_gates(name)
+            if ep.scope != "alias_entries":
+                raise BlockedEndpoint(f"{name} is not an alias entry endpoint")
             if not isinstance(alias, str) or not _ALIAS_NAME_RE.fullmatch(alias):
                 raise WriteRefused("alias name is not valid")
             canonical = check_alias_address(address)
-            if not self._write_lock.acquire(blocking=False):
-                raise WriteRefused("another write is still running")
-            try:
-                if self._writes_used >= WRITE_BUDGET:
-                    raise WriteRefused(f"write budget of {WRITE_BUDGET} for this server run is used up")
-                self._writes_used += 1
+            with self._write_slot():
                 outcome = "error"
                 result = self._send(ep.method, check_path(f"{ep.path}/{alias}"), {"address": canonical},
                                     client=self._get_write_client())
-            finally:
-                self._write_lock.release()
             if not isinstance(result, dict) or result.get("status") != "done":
                 status = clean_text(str(result.get("status", "")) if isinstance(result, dict) else "", 40)
                 raise ApiError(f"the firewall did not apply the change (status: {status or 'none'})")
@@ -443,6 +444,55 @@ class OPNsenseAPI:
         finally:
             _write_audit.warning("write endpoint=%s alias=%s address=%s outcome=%s", clean_text(str(name), 24),
                                  clean_text(str(alias), 32), shown, outcome)
+
+    def write_rule_toggle(self, rule_uuid: str, enabled: bool) -> dict[str, str]:
+        """Enable or disable ONE MVC firewall rule and make the change live (endpoints rule_toggle then rule_apply).
+        Same gates, budget (the pair is one unit), lock and audit line as write(). The apply call runs only after the
+        toggle reported exactly the requested state and a real change. If the toggle is saved but the apply fails, the
+        error says so and nothing is retried. Returns {"result": "Enabled"|"Disabled", "apply": "ok"}."""
+        outcome = "refused"
+        shown = clean_text(str(rule_uuid), 36)
+        try:
+            toggle = self.check_write_gates("rule_toggle")
+            apply_ep = self.check_write_gates("rule_apply")
+            if not isinstance(rule_uuid, str) or not RULE_UUID_RE.fullmatch(rule_uuid):
+                raise WriteRefused("rule id is not a valid uuid")
+            if not isinstance(enabled, bool):
+                raise WriteRefused("enabled must be true or false")
+            want = "Enabled" if enabled else "Disabled"
+            with self._write_slot():
+                outcome = "error"
+                client = self._get_write_client()
+                result = self._send(toggle.method, check_path(f"{toggle.path}/{rule_uuid}/{'1' if enabled else '0'}"),
+                                    None, client=client)
+                if not isinstance(result, dict) or result.get("result") != want or result.get("changed") is not True:
+                    raise ApiError("the firewall did not change the rule (it may already be in that state)")
+                outcome = "saved_not_live"
+                applied = self._send(apply_ep.method, check_path(apply_ep.path), None, client=client)
+            status = clean_text(str(applied.get("status", "")), 40) if isinstance(applied, dict) else ""
+            if not status.upper().startswith("OK"):
+                raise ApiError(f"the rule change was saved but could not be applied (status: {status or 'none'}); "
+                               "nothing was retried")
+            outcome = "ok"
+            return {"result": want, "apply": "ok"}
+        except WritesDisabled:
+            outcome = "disabled"
+            raise
+        finally:
+            _write_audit.warning("write endpoint=rule_toggle rule=%s enabled=%s outcome=%s", shown, enabled, outcome)
+
+    @contextmanager
+    def _write_slot(self) -> Iterator[None]:
+        """One write in flight and the per-process budget; held for the whole write."""
+        if not self._write_lock.acquire(blocking=False):
+            raise WriteRefused("another write is still running")
+        try:
+            if self._writes_used >= WRITE_BUDGET:
+                raise WriteRefused(f"write budget of {WRITE_BUDGET} for this server run is used up")
+            self._writes_used += 1
+            yield
+        finally:
+            self._write_lock.release()
 
     def check_write_gates(self, name: str) -> Endpoint:
         """The gates every write passes before anything is sent: OPNSENSE_ALLOW_WRITES, the write endpoint and its

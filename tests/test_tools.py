@@ -765,7 +765,7 @@ def test_every_tool_is_declared_read_only_and_schemas_show_limits():
             return await client.list_tools()
 
     tools = {t.name: t for t in asyncio.run(fetch())}
-    assert len(tools) == 26
+    assert len(tools) == 28
     probes = {"opn_ping", "opn_traceroute"}  # active probes: checked in tests/test_probe_gate.py
     writer = tools["opn_apply_plan"].annotations  # the one write tool: destructive, so clients prompt for it
     assert writer is not None and writer.readOnlyHint is False and writer.destructiveHint is True

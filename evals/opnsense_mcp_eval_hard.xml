@@ -18,10 +18,12 @@
     <question>Every intrusion-detection alert in the lab's alert log was raised by traffic from one and the same source address. What hardware (MAC) address does the firewall's neighbour table list for that source? Answer in lowercase with colons, for example aa:bb:cc:dd:ee:ff.</question>
     <answer>00:50:56:c0:00:01</answer>
   </qa_pair>
+  <!-- RETIRED 2026-12-15: rested on configuration revisions the firewall pruned (backup count set to 10).
   <qa_pair>
     <question>A custom intrusion-detection rule was added through the API and later deleted through the API. How many alerts in the alert log were raised at a time between the configuration revision that added the rule and the revision that deleted it? Answer with a number.</question>
     <answer>492</answer>
   </qa_pair>
+  -->
   <qa_pair>
     <question>The alert log names the network device on which each alert was raised. What IPv4 address, with its prefix length, is assigned to that device? Answer in the form a.b.c.d/n.</question>
     <answer>192.168.71.2/24</answer>
@@ -38,20 +40,28 @@
     <question>The firewall lists 65 installable intrusion-detection rule sets, each with a provider named at the start of its description. Counting only rule sets from the ET open provider, how many have a file name that does NOT start with "emerging-"? Answer with a number.</question>
     <answer>8</answer>
   </qa_pair>
+  <!-- RETIRED 2026-12-15: rested on configuration revisions the firewall pruned (backup count set to 10).
   <qa_pair>
     <question>On 2026-12-13 (UTC), during which hour of the day were the most configuration revisions saved? Answer with the two-digit hour, 00 to 23.</question>
     <answer>09</answer>
   </qa_pair>
+  -->
+  <!-- RETIRED 2026-12-15: rested on configuration revisions the firewall pruned (backup count set to 10).
   <qa_pair>
     <question>On 2026-12-13 (UTC), how many configuration revisions were caused by API calls that add, delete, toggle or move ordinary firewall filter rules? Port-forward (destination NAT) rules and aliases do not count. Answer with a number.</question>
     <answer>18</answer>
   </qa_pair>
+  -->
+  <!-- RETIRED 2026-12-15: rested on configuration revisions the firewall pruned (backup count set to 10).
   <qa_pair>
     <question>Two port-forward (destination NAT) rules were each toggled several times and then deleted together in one call. The first revision that names either rule's UUID is a toggle. How many seconds passed between that first revision and the revision that deleted them? Answer with a number.</question>
     <answer>448</answer>
   </qa_pair>
+  -->
+  <!-- RETIRED 2026-12-15: rested on configuration revisions the firewall pruned (backup count set to 10).
   <qa_pair>
     <question>The alert log's oldest alert and its newest alert were raised some time apart. How many configuration revisions were saved at a time between those two alerts (inclusive)? Answer with a number.</question>
     <answer>2</answer>
   </qa_pair>
+  -->
 </evaluation>

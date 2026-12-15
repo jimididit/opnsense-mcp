@@ -520,10 +520,11 @@ _EPOCH_RE = re.compile(r"[0-9]{9,10}(\.[0-9]{1,9})?")
 
 
 def _history_epoch(raw_time: Any, revision_id: str) -> float | None:
-    """Save time as seconds since 1970 with the fraction: the firewall's `time` value, else the number inside the
-    revision id (`config-<seconds>.<fraction>.xml`). None when neither is a plain number."""
+    """Save time as seconds since 1970 with the fraction: the number inside the revision id
+    (`config-<seconds>.<fraction>.xml`, four decimals), else the firewall's `time` value (two decimals).
+    None when neither is a plain number."""
     inner = revision_id[len("config-"):-len(".xml")] if _REVISION_ID_RE.fullmatch(revision_id) else ""
-    for candidate in (str(raw_time), inner):
+    for candidate in (inner, str(raw_time)):
         if _EPOCH_RE.fullmatch(candidate):
             return round(float(candidate), 4)
     return None

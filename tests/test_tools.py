@@ -688,8 +688,9 @@ def test_every_tool_is_declared_read_only_and_schemas_show_limits():
             return await client.list_tools()
 
     tools = {t.name: t for t in asyncio.run(fetch())}
-    assert len(tools) == 17
-    for tool in tools.values():
+    assert len(tools) == 19
+    probes = {"opn_ping", "opn_traceroute"}  # active probes: checked in tests/test_probe_gate.py
+    for tool in (t for t in tools.values() if t.name not in probes):
         a = tool.annotations
         assert a is not None and a.readOnlyHint is True and a.destructiveHint is False, tool.name
         assert a.idempotentHint is True and a.openWorldHint is False, tool.name

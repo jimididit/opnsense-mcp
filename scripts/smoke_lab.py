@@ -344,7 +344,8 @@ def main() -> int:
     if urlsplit(config.url).hostname != LAB_HOST:
         print(f"refusing: OPNSENSE_URL host is not the lab VM ({LAB_HOST})", file=sys.stderr)
         return 2
-    print(f"target: {config.url}  verify_tls: {config.verify is not False}  writes: {config.allow_writes}")
+    print(f"target: {config.url}  verify_tls: {config.verify is not False}  writes: {config.allow_writes}  "
+          f"probes: {config.allow_probes} (allowed networks: {len(config.probe_allow)})")
 
     server._api = OPNsenseAPI(config)
     try:

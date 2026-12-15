@@ -18,6 +18,7 @@ Target release: OPNsense 26.7.x (snake_case endpoints, no savepoint API).
 from __future__ import annotations
 
 import ipaddress
+import logging
 import posixpath
 import re
 import threading
@@ -31,6 +32,7 @@ from urllib.parse import unquote
 import httpx
 
 from .config import Config
+from .sanitize import clean_text
 
 _SUFFIX_RE = re.compile(r"[A-Za-z0-9_.,-]+")
 
@@ -107,6 +109,13 @@ ENDPOINTS: dict[str, Endpoint] = {
     # Suricata reads. query_alerts is a POST search, not a write. (get_alert_info needs an id suffix: 404 without.)
     "ids_status": Endpoint("ids/service/status"),  # lab-verified 2026-12-13
     "ids_alerts": Endpoint("ids/service/query_alerts", method="POST"),  # lab-verified 2026-12-13
+    # Probe endpoints (approved exception to "no write tools"): run only through OPNsenseAPI.probe(), never call().
+    # Shapes from the source at commit 09a98cd and the owner's devtools capture 2026-12-14; lab-verified: pending.
+    "ping_set": Endpoint("diagnostics/ping/set", method="POST", probe=True),
+    "ping_start": Endpoint("diagnostics/ping/start", method="POST", probe=True),
+    "ping_remove": Endpoint("diagnostics/ping/remove", method="POST", probe=True),
+    "ping_jobs": Endpoint("diagnostics/ping/search_jobs", method="POST", probe=True),
+    "traceroute_run": Endpoint("diagnostics/traceroute/set", method="POST", probe=True),
     "backup_providers": Endpoint("core/backup/providers"),  # probe only: no tool uses it
     "backup_list": Endpoint("core/backup/backups"),  # config revisions; suffix is the host id, "this"
     # The newest saved config.xml (raw XML). Read only through call_raw and parsed in memory; never returned.
@@ -172,6 +181,11 @@ PROBE_KINDS = frozenset({"ping", "traceroute"})
 PROBE_BUDGET = 20  # probes per server process (failed ones count)
 PROBE_MIN_SPACING = 2.0  # seconds between the start of two probes
 PING_MAX_COUNT = 3
+TRACEROUTE_TIMEOUT = 35.0  # the firewall script stops at 20 s; allow for its overhead
+PING_POLLS = 4
+PING_DESCRIPTION = "opnsense-mcp probe"  # marks our jobs so a stale one can be swept
+_JOB_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_audit = logging.getLogger("opnsense_mcp.probe")
 _IP_TEXT_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}")
 # Refused even when an allowlisted network covers them: cloud metadata services.
 _PROBE_NEVER = tuple(ipaddress.ip_network(n) for n in ("169.254.169.254/32", "fd00:ec2::254/128"))
@@ -207,6 +221,7 @@ class OPNsenseAPI:
         self._probe_lock = threading.Lock()  # held for the whole probe: one in flight
         self._probes_used = 0
         self._last_probe = float("-inf")
+        self._slot_active = False
         self._client = httpx.Client(
             base_url=config.url + "/",
             auth=(config.api_key, config.api_secret),
@@ -239,9 +254,15 @@ class OPNsenseAPI:
             if not _SUFFIX_RE.fullmatch(suffix) or suffix in {".", ".."}:
                 raise BlockedEndpoint("invalid path suffix")
             path = f"{path}/{suffix}"
-        path = check_path(path)
+        return self._send(ep.method, check_path(path), json)
+
+    def _send(self, method: str, path: str, json: dict[str, Any] | None, timeout: float | None = None) -> Any:
+        """One JSON request. `path` has already passed check_path. `timeout` overrides the default (probes only)."""
         try:
-            resp = self._client.request(ep.method, path, json=json)
+            if timeout is None:
+                resp = self._client.request(method, path, json=json)
+            else:
+                resp = self._client.request(method, path, json=json, timeout=timeout)
         except httpx.HTTPError as exc:
             raise ApiError(f"request failed: {type(exc).__name__}") from None
         if resp.status_code in (401, 403):
@@ -278,9 +299,113 @@ class OPNsenseAPI:
                 raise ProbeRefused(f"probe budget of {PROBE_BUDGET} for this server run is used up")
             self._probes_used += 1
             self._last_probe = now
+            self._slot_active = True
             yield ip, count
         finally:
+            self._slot_active = False
             self._probe_lock.release()
+
+    def _probe_call(
+        self, name: str, suffix: str | None = None, json: dict[str, Any] | None = None, timeout: float | None = None
+    ) -> Any:
+        """Send one request to a registered probe endpoint. Only valid inside probe_slot()."""
+        ep = ENDPOINTS.get(name)
+        if ep is None or not ep.probe or not self._slot_active:
+            raise BlockedEndpoint(f"{name} is not a probe endpoint, or no probe slot is held")
+        path = ep.path
+        if suffix is not None:
+            if not _JOB_ID_RE.fullmatch(suffix):
+                raise BlockedEndpoint("invalid probe job id")
+            path = f"{path}/{suffix}"
+        return self._send(ep.method, check_path(path), json, timeout)
+
+    def probe(self, kind: str, target: str, count: int = 1) -> dict[str, Any]:
+        """Run one authorized probe and return the firewall's raw answer for the tool to validate:
+        ping gives {"job": <job row>}, traceroute gives {"response": <response>}. Writes one audit line to stderr."""
+        outcome = "error"
+        try:
+            with self.probe_slot(kind, target, count) as (ip, n):
+                result = self._ping(ip, n) if kind == "ping" else self._traceroute(ip)
+            outcome = "ok"
+            return result
+        except ProbeRefused:
+            outcome = "refused"
+            raise
+        except ProbesDisabled:
+            outcome = "disabled"
+            raise
+        finally:
+            _audit.warning("probe kind=%s target=%s outcome=%s", clean_text(kind, 12), clean_text(target, 45), outcome)
+
+    def _ping_remove(self, job: str) -> bool:
+        for _ in range(2):
+            try:
+                res = self._probe_call("ping_remove", job)
+                if isinstance(res, dict) and res.get("status") == "ok":
+                    return True
+            except ApiError:
+                pass
+        _audit.warning("ping job %s could not be removed: remove it in the GUI (Interfaces: Diagnostics: Ping)", job)
+        return False
+
+    def _sweep_stale_pings(self) -> None:
+        """Remove ping jobs this server left behind (a killed server never reached its `finally`, and the firewall
+        would keep pinging for up to a day). Only jobs whose description is ours are touched. Best effort."""
+        try:
+            jobs = self._probe_call("ping_jobs", json={"current": 1, "rowCount": 100})
+        except ApiError:
+            return
+        rows = jobs.get("rows") if isinstance(jobs, dict) else None
+        for r in rows if isinstance(rows, list) else []:
+            if isinstance(r, dict) and r.get("description") == PING_DESCRIPTION and _JOB_ID_RE.fullmatch(
+                str(r.get("id", ""))
+            ):
+                self._ping_remove(str(r["id"]))
+
+    def _ping(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address, seconds: int) -> dict[str, Any]:
+        """Fixed template: no source address, packet size, fragment option or interval is ever sent. The firewall
+        has no ping count: the job runs for up to a day, so it is always removed here, success or not."""
+        settings = {
+            "hostname": str(ip), "fam": "ip" if ip.version == 4 else "ip6", "source_address": "",
+            "packetsize": "", "disable_frag": "0", "interval": "", "description": PING_DESCRIPTION,
+        }
+        self._sweep_stale_pings()
+        created = self._probe_call("ping_set", json={"ping": {"settings": settings}})
+        job = created.get("uuid") if isinstance(created, dict) else None
+        if not isinstance(created, dict) or created.get("result") != "ok" or not isinstance(job, str):
+            raise ApiError("the firewall did not create a ping job")
+        if not _JOB_ID_RE.fullmatch(job):
+            raise ApiError("the firewall returned an odd ping job id")
+        row: dict[str, Any] = {}
+        try:
+            started = self._probe_call("ping_start", job)
+            if not isinstance(started, dict) or started.get("status") != "ok":
+                raise ApiError("the ping job did not start")
+            time.sleep(seconds + 1.0)
+            for attempt in range(PING_POLLS):
+                jobs = self._probe_call("ping_jobs", json={"current": 1, "rowCount": 100})
+                rows = jobs.get("rows") if isinstance(jobs, dict) else None
+                row = next((r for r in rows or [] if isinstance(r, dict) and r.get("id") == job), {})
+                if row.get("send") is not None:
+                    break
+                if attempt < PING_POLLS - 1:
+                    time.sleep(0.5)
+        finally:
+            removed = self._ping_remove(job)
+        if not removed:
+            raise ApiError(f"ping job {job} could not be removed; remove it in the GUI (Interfaces: Diagnostics: Ping)")
+        return {"job": row}
+
+    def _traceroute(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> dict[str, Any]:
+        settings = {
+            "hostname": str(ip), "ipproto": "inet" if ip.version == 4 else "inet6", "protocol": "icmp",
+            "source_address": "",
+        }
+        body = {"traceroute": {"settings": settings}}
+        res = self._probe_call("traceroute_run", json=body, timeout=TRACEROUTE_TIMEOUT)
+        if not isinstance(res, dict) or res.get("result") != "ok":
+            raise ApiError("the firewall refused the traceroute request")
+        return {"response": res.get("response")}
 
     def call_raw(self, name: str, suffix: str) -> RawBody:
         """Fetch a registered raw endpoint (GET only). Same registry, suffix and blocklist checks as call();

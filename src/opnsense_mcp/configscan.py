@@ -802,7 +802,23 @@ def check_dns_listen(settings: SystemSettings) -> list[Finding]:
     return findings
 
 
-def check_ssh_settings(settings: ManagementSettings | None) -> list[Finding]:
+def wan_inbound_closed(wans: list[WanInterface], rules: list[Rule], forwards: list[PortForward]) -> bool:
+    """True only when the WAN exists and nothing in the config lets traffic in from it: no enabled non-outbound pass
+    rule that applies to the WAN (floating rules count) and no enabled WAN port forward. The default block then
+    applies. Rule order, automatic rules and anything upstream (another router) are not seen, so this is "no
+    configured path", not proof."""
+    if not wans:
+        return False
+    if any(r.enabled and r.action == "pass" and r.direction != "out" and r.applies_to_wan() for r in rules):
+        return False
+    return not any(f.enabled and not f.nordr and f.applies_to_wan() for f in forwards)
+
+
+_WAN_CLOSED_NOTE = (" No pass rule or port forward lets traffic in from the WAN, so the default block keeps it "
+                    "unreachable from the internet; a rule added later would expose it.")
+
+
+def check_ssh_settings(settings: ManagementSettings | None, wan_closed: bool = False) -> list[Finding]:
     if settings is None or not settings.ssh_enabled:
         return []
     findings = []
@@ -815,13 +831,13 @@ def check_ssh_settings(settings: ManagementSettings | None) -> list[Finding]:
             settings))
     if not settings.ssh_interfaces or "wan" in settings.ssh_interfaces:
         findings.append(Finding(
-            "ssh_settings", "medium",
+            "ssh_settings", "low" if wan_closed else "medium",
             "SSH listens on all interfaces, the WAN included: it is reachable from any network a firewall rule "
-            "allows.", settings))
+            "allows." + (_WAN_CLOSED_NOTE if wan_closed else ""), settings))
     return findings
 
 
-def check_webgui_settings(settings: ManagementSettings | None) -> list[Finding]:
+def check_webgui_settings(settings: ManagementSettings | None, wan_closed: bool = False) -> list[Finding]:
     if settings is None:
         return []
     findings = []
@@ -831,7 +847,7 @@ def check_webgui_settings(settings: ManagementSettings | None) -> list[Finding]:
         findings.append(Finding(
             "webgui_settings", "info",
             "The web GUI listens on all interfaces, the WAN included: it is reachable from any network a firewall "
-            "rule allows.", settings))
+            "rule allows." + (_WAN_CLOSED_NOTE if wan_closed else ""), settings))
     return findings
 
 
@@ -1183,6 +1199,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     settings = system_settings(root)
     users, group_count, restricted_groups = user_accounts(root)
     ids = ids_settings(root)
+    wan_closed = wan_inbound_closed(wans, rules, forwards)
     present = {tag.lower() for tag in (e.tag for e in root.iter()) if isinstance(tag, str)}
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
@@ -1190,8 +1207,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
         + check_wan_interface_blocking(wans)
         + check_wide_open_pass(rules, known_aliases)
         + check_firewall_services_open(rules, management)
-        + check_ssh_settings(management)
-        + check_webgui_settings(management)
+        + check_ssh_settings(management, wan_closed)
+        + check_webgui_settings(management, wan_closed)
         + check_default_block_logging(settings)
         + check_remote_logging(settings)
         + check_lockout_protection(settings, management)
@@ -1211,6 +1228,7 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "legacy_rules": len(old_rules),
             "wan_interfaces_assumed": list(_WAN_IDENTIFIERS),
             "wan_interface_found": bool(wans),
+            "wan_inbound_closed": wan_closed,
             "aliases_read": len(known_aliases),
             "management_settings_found": management is not None,
             "floating_rules_skipped": sum(1 for r in rules if r.floating or not r.interfaces),

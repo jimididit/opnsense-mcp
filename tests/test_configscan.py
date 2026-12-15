@@ -673,3 +673,45 @@ def test_ids_policy_text_is_cleaned_and_odd_values_are_safe():
     assert "<" not in p["description"] and len(p["description"]) <= 40
     assert (p["priority"], p["content_filters"], p["applies_to_rules_with_action"]) == (0, 3, ["alert", "drop"])
     assert (p["rulesets"], p["rulesets_not_found"]) == ([], 0)
+
+
+WAN_UP = "<interfaces><wan><enable>1</enable><if>igc0</if></wan><lan><if>igc1</if></lan></interfaces>"
+CLIENT_MGMT = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>52022</port>",
+                   web="<protocol>https</protocol>")
+
+
+def exposure(out, check):
+    return [f for f in out["findings"] if f["check"] == check and "listens on all interfaces" in f["text"]]
+
+
+def test_all_interface_listening_is_lowered_only_when_no_wan_path_is_configured():
+    closed = configscan.review(config(rule("a", interface="opt2", dest="(self)", port=""), extra=WAN_UP + CLIENT_MGMT))
+    assert closed["coverage"]["wan_inbound_closed"] is True
+    ssh = exposure(closed, "ssh_settings")[0]
+    assert ssh["severity"] == "low" and "default block" in ssh["text"]
+    assert exposure(closed, "webgui_settings")[0]["severity"] == "info"
+    assert "default block" in exposure(closed, "webgui_settings")[0]["text"]
+
+
+@pytest.mark.parametrize("extra_rules", [
+    rule("w", interface="wan", dest="wanip", port="443"),  # WAN pass rule
+    rule("f", interface="", dest="any", port="443"),  # floating rule applies to the WAN too
+])
+def test_a_wan_pass_rule_keeps_the_exposure_severity(extra_rules):
+    out = configscan.review(config(extra_rules, extra=WAN_UP + CLIENT_MGMT))
+    assert out["coverage"]["wan_inbound_closed"] is False
+    ssh = exposure(out, "ssh_settings")[0]
+    assert ssh["severity"] == "medium" and "default block" not in ssh["text"]
+
+
+def test_a_wan_block_rule_or_outbound_pass_does_not_count_as_a_path():
+    rules = (rule("b", interface="wan", action="block", dest="wanip", port="1")
+             + rule("o", interface="wan", direction="out", dest="any", port=""))
+    out = configscan.review(config(rules, extra=WAN_UP + CLIENT_MGMT))
+    assert exposure(out, "ssh_settings")[0]["severity"] == "low"
+
+
+def test_without_a_wan_interface_the_exposure_is_never_lowered():
+    out = configscan.review(config("", extra=CLIENT_MGMT))
+    assert out["coverage"]["wan_inbound_closed"] is False
+    assert exposure(out, "ssh_settings")[0]["severity"] == "medium"

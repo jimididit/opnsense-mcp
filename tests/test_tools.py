@@ -1218,3 +1218,110 @@ def test_ids_rules_summary_rejects_bad_input(use_api, kwargs):
     use_api(lambda r: httpx.Response(200, json={"rows": [], "total": 0}))
     with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
         server.opn_ids_rules_summary(**kwargs)
+
+
+# --- absolute time range (since / until) on opn_config_history and opn_ids_alert_summary ---
+
+
+def _history_days():
+    return [
+        _revision(1, time_iso="2026-12-14T00:00:00+00:00", description="first of the 14th"),
+        _revision(2, time_iso="2026-12-13T23:59:59+00:00", description="last of the 13th"),
+        _revision(3, time_iso="2026-12-13T12:00:00+00:00", description="noon of the 13th"),
+        _revision(4, time_iso="2026-12-13T00:00:00+00:00", description="first of the 13th"),
+        _revision(5, time_iso="2026-12-12T23:59:59+00:00", description="last of the 12th"),
+        _revision(6, time_iso="2026-12-13T09:00:00+02:00", description="offset time (07:00 UTC)"),
+    ]
+
+
+def test_config_history_selects_one_whole_day(use_api):
+    use_api(lambda r: httpx.Response(200, json={"items": _history_days()}))
+    out = server.opn_config_history(since="2026-12-13", until="2026-12-14")
+    assert [e["description"] for e in out["entries"]] == [
+        "last of the 13th", "noon of the 13th", "first of the 13th", "offset time (07:00 UTC)"]
+    assert (out["total"], out["matched"]) == (6, 4)
+    assert out["window"] == {"since": "2026-12-13T00:00:00Z", "until": "2026-12-14T00:00:00Z"}
+
+
+def test_config_history_since_is_inclusive_until_is_exclusive(use_api):
+    use_api(lambda r: httpx.Response(200, json={"items": _history_days()}))
+    assert server.opn_config_history(since="2026-12-14T00:00:00Z")["matched"] == 1
+    assert server.opn_config_history(until="2026-12-13T00:00:00Z")["matched"] == 1
+    only_until = server.opn_config_history(until="2026-12-13T12:00:00Z")
+    assert "noon of the 13th" not in [e["description"] for e in only_until["entries"]]
+    assert only_until["window"] == {"until": "2026-12-13T12:00:00Z"}
+
+
+def test_config_history_range_combines_with_search_and_limit(use_api):
+    use_api(lambda r: httpx.Response(200, json={"items": _history_days()}))
+    out = server.opn_config_history(search="13th", since="2026-12-13", until="2026-12-14", limit=1)
+    assert (out["matched"], out["returned"]) == (3, 1)
+
+
+def test_config_history_without_a_range_has_no_window_key(use_api):
+    use_api(lambda r: httpx.Response(200, json={"items": _history_days()}))
+    assert "window" not in server.opn_config_history()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"since": "yesterday"}, {"since": "2026-13-45"}, {"until": "2026-12-13T25:00"}, {"since": "2026-12-13;rm"},
+    {"since": "2026-12-14", "until": "2026-12-14"}, {"since": "2026-12-14", "until": "2026-12-13"},
+    {"since": "2026-12-13", "since_hours": 5},
+])
+def test_config_history_rejects_bad_ranges(use_api, kwargs):
+    use_api(lambda r: httpx.Response(200, json={"items": []}))
+    with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
+        server.opn_config_history(**kwargs)
+
+
+def test_alert_summary_range_skips_newer_and_stops_at_older(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_IDS_PAGE", 2)
+    handler, pages = alert_log([60, 600, 3000, 3700, 7200, 9000])  # 14:39 14:30 13:50 13:38 12:40 12:10
+    use_api(handler)
+    out = server.opn_ids_alert_summary(since="2026-12-11T13:00:00Z", until="2026-12-11T14:00:00Z")
+    assert (out["alerts_read"], out["status"]) == (2, "complete")
+    assert out["newest"] == stamp(3000) and out["oldest"] == stamp(3700)
+    assert out["window"] == {"since": "2026-12-11T13:00:00Z", "until": "2026-12-11T14:00:00Z"}
+    assert pages == [1, 2, 3]
+
+
+def test_alert_summary_until_alone_reads_to_the_end_of_the_log(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_IDS_PAGE", 2)
+    handler, _ = alert_log([60, 600, 3000, 3700, 7200])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(until="2026-12-11T14:00:00Z")
+    assert (out["alerts_read"], out["status"]) == (3, "complete")
+    assert out["window"] == {"until": "2026-12-11T14:00:00Z"}
+
+
+def test_alert_summary_range_truncates_when_the_budget_runs_out(use_api):
+    handler, _ = alert_log([3000, 3100, 3200, 3300])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=2, since="2026-12-11T13:00:00Z", until="2026-12-11T14:00:00Z")
+    assert (out["alerts_read"], out["status"]) == (2, "truncated")
+
+
+def test_alert_summary_range_with_nothing_in_it(use_api):
+    handler, _ = alert_log([60, 600])
+    use_api(handler)
+    out = server.opn_ids_alert_summary(since="2026-12-10", until="2026-12-11")
+    assert (out["alerts_read"], out["status"], out["newest"]) == (0, "complete", "")
+
+
+def test_alert_summary_range_that_never_reaches_the_start_is_truncated(use_api, monkeypatch):
+    monkeypatch.setattr(server, "_IDS_PAGE", 2)
+    monkeypatch.setattr(server, "_IDS_MAX_ROWS", 4)
+    handler, _ = alert_log(list(range(10, 210, 10)))  # 20 alerts, all newer than the range: the page cap ends it
+    use_api(handler)
+    out = server.opn_ids_alert_summary(max_rows=3, since="2026-12-10", until="2026-12-11")
+    assert (out["alerts_read"], out["status"]) == (0, "truncated")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"since": "soon"}, {"until": "2026-02-30"}, {"since": "2026-12-14", "until": "2026-12-13"},
+    {"since": "2026-12-13", "since_hours": 5},
+])
+def test_alert_summary_rejects_bad_ranges(use_api, kwargs):
+    use_api(lambda r: httpx.Response(200, json={"total": 0, "rows": []}))
+    with pytest.raises(Exception):  # noqa: B017 (pydantic or ValueError, depending on the entry point)
+        server.opn_ids_alert_summary(**kwargs)

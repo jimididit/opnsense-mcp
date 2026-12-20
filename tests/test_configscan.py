@@ -38,7 +38,7 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     cov = out["coverage"]
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
     assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
-                                 "wan_block_private", "wide_open_pass", "firewall_services_open", "ssh_settings",
+                                 "wan_block_private", "wide_open_pass", "rule_shadowed", "firewall_services_open", "ssh_settings",
                                  "webgui_settings", "admin_without_second_factor", "user_api_keys", "user_ssh_keys",
                                  "default_block_logging", "remote_logging", "lockout_protection", "dns_listen",
                                  "ids_settings"]
@@ -95,7 +95,7 @@ def test_legacy_flags_follow_the_php_truthiness():
         + legacy(extra="<log/>", descr="empty log element")  # empty: logging off, finding
         + legacy(type_="block", descr="block")
     ))
-    assert {f["rule"]["description"] for f in configscan.review(xml)["findings"] if "rule" in f} == {
+    assert {f["rule"]["description"] for f in logging_only(configscan.review(xml))} == {
         "log zero", "disabled zero", "empty log element"}
 
 
@@ -715,3 +715,133 @@ def test_without_a_wan_interface_the_exposure_is_never_lowered():
     out = configscan.review(config("", extra=CLIENT_MGMT))
     assert out["coverage"]["wan_inbound_closed"] is False
     assert exposure(out, "ssh_settings")[0]["severity"] == "medium"
+
+
+# Rule order and IPv6 isolation (26.7 source: Plugin.php buckets, FilterRule.php quick defaults, util.inc IPv6 flag).
+def ifaces(**modes):
+    """<interfaces> with the given IPv6 mode per interface ('' = none); wan is always present."""
+    body = "".join(f"<{name}><if>x</if><ipaddrv6>{mode}</ipaddrv6>{'<subnetv6>64</subnetv6>' if ':' in mode else ''}"
+                   f"</{name}>" for name, mode in {"wan": "dhcp6", **modes}.items())
+    return f"<interfaces>{body}</interfaces>"
+
+
+def checks(out, check):
+    return {f["rule"]["uuid"] or f["rule"]["description"]: f["severity"] for f in out["findings"]
+            if f["check"] == check}
+
+
+def legacy_rule(descr, interface, *, type_="pass", dest="<any/>", extra=""):
+    return legacy(type_=type_, interface=interface, dest=dest, protocol="", descr=descr, extra=extra)
+
+
+def test_new_style_rules_come_before_legacy_rules_on_the_same_interface():
+    priv = "<network>RFC1918</network>"
+    xml = config(
+        block_rule("mvc_block", "opt2", 100, "RFC1918") + open_rule("mvc_open", "opt3", 100),
+        legacy=legacy_rule("legacy_open", "opt2") + legacy_rule("legacy_block", "opt3", type_="block", dest=priv),
+        extra=ALIASES,
+    )
+    found = checks(configscan.review(xml), "wide_open_pass")
+    # the new-style block runs first on opt2; on opt3 the legacy block comes after the new-style pass
+    assert found == {"legacy_open": "info", "mvc_open": "medium"}
+
+
+def test_new_style_rule_on_two_interfaces_is_floating_and_its_block_counts_for_both():
+    xml = config(block_rule("float_block", "opt2,opt3", 100, "RFC1918") + open_rule("float_open", "opt4,opt5", 200)
+                 + open_rule("p2", "opt2", 300) + open_rule("p3", "opt3", 300), extra=ALIASES)
+    out = configscan.review(xml)
+    assert checks(out, "wide_open_pass") == {"p2": "info", "p3": "info"}
+    assert out["coverage"]["floating_rules"] == 2 and out["coverage"]["floating_rules_skipped"] == 2
+
+
+def test_only_quick_blocks_count_and_legacy_floating_defaults_to_not_quick():
+    priv = "<network>RFC1918</network>"
+    floating = "<floating>yes</floating>"
+    not_quick = config("", legacy=legacy_rule("fb", "opt2", type_="block", dest=priv, extra=floating)
+                       + legacy_rule("open", "opt2"), extra=ALIASES)
+    assert checks(configscan.review(not_quick), "wide_open_pass") == {"open": "medium"}
+    quick = config("", legacy=legacy_rule("fb", "opt2", type_="block", dest=priv, extra=floating + "<quick>1</quick>")
+                   + legacy_rule("open", "opt2"), extra=ALIASES)
+    assert checks(configscan.review(quick), "wide_open_pass") == {"open": "info"}
+    empty = config("", legacy=legacy_rule("eb", "opt2", type_="block", dest=priv, extra="<quick/>")
+                   + legacy_rule("open", "opt2"), extra=ALIASES)
+    out = configscan.review(empty)
+    assert checks(out, "wide_open_pass") == {"open": "medium"} and out["coverage"]["non_quick_rules"] == 1
+
+
+def test_interface_group_rules_apply_to_members_and_unconfigured_new_style_rules_are_not_loaded():
+    groups = "<ifgroups><ifgroupentry><ifname>VLANS</ifname><members>opt2 opt3</members></ifgroupentry></ifgroups>"
+    xml = config(open_rule("ghost", "opt9", 1),
+                 legacy=legacy_rule("gb", "VLANS", type_="block", dest="<network>RFC1918</network>")
+                 + legacy_rule("o2", "opt2") + legacy_rule("o4", "opt4"),
+                 extra=ALIASES + groups + ifaces(opt2="", opt3="", opt4=""))
+    out = configscan.review(xml)
+    assert checks(out, "wide_open_pass") == {"o2": "info", "o4": "medium"}
+    assert (out["coverage"]["group_rules"], out["coverage"]["rules_not_loaded"]) == (1, 1)
+
+
+def test_rule_shadowed_needs_an_earlier_quick_rule_with_another_action_that_covers_it():
+    xml = config(
+        open_rule("pass_all", "opt2", 1) + block_rule("blocked_late", "opt2", 2, "any")        # shadowed
+        + open_rule("p3", "opt3", 1) + open_rule("same_action", "opt3", 2)                     # duplicate: silent
+        + rule("narrow", interface="opt4", seq="1", source="any", dest="any", port="443", proto="TCP")
+        + block_rule("wider", "opt4", 2, "any")                                                # not covered
+        + block_rule("b5", "opt5", 1, "any").replace("<log>", "<sched>work</sched><log>")      # scheduled
+        + open_rule("after_sched", "opt5", 2)
+        + block_rule("b6", "opt6", 1, "any").replace("<log>", "<quick>0</quick><log>")         # not quick
+        + open_rule("after_non_quick", "opt6", 2))
+    out = configscan.review(xml)
+    assert checks(out, "rule_shadowed") == {"blocked_late": "low"}
+    shadow = next(f for f in out["findings"] if f["check"] == "rule_shadowed")
+    assert shadow["detail"]["earlier_rule"]["sequence"] == "1" and shadow["rule"]["quick"] is True
+
+
+def test_firewall_services_open_is_info_behind_an_earlier_quick_block():
+    everywhere = mgmt(web="<protocol>https</protocol>", ssh="<enabled>enabled</enabled>")
+    xml = config(block_rule("deny_fw", "opt2", 1, "(self)") + services_rule("blocked", "opt2")
+                 + services_rule("open", "opt3")
+                 + services_rule("not_quick", "opt4").replace("<log>", "<quick>0</quick><log>"), extra=everywhere)
+    out = configscan.review(xml)
+    found = {f["rule"]["uuid"]: f for f in out["findings"] if f["check"] == "firewall_services_open"}
+    assert found["blocked"]["severity"] == "info" and found["blocked"]["detail"]["earlier_block"]["sequence"] == "1"
+    assert found["open"]["severity"] == "medium" and "No earlier quick rule" in found["open"]["text"]
+    assert "not quick" in found["not_quick"]["text"]
+
+
+def v6_findings(out):
+    return {f["rule"]["uuid"]: (f["severity"], f["text"]) for f in out["findings"]
+            if f["check"] == "wide_open_pass" and f.get("detail", {}).get("family") == "IPv6"}
+
+
+def test_ipv6_isolation_when_interfaces_have_no_ipv6_or_ipv6_is_disabled():
+    rules = open_rule("v6", "opt2", 2, ipp="inet6") + block_rule("b", "opt2", 1, "RFC1918")
+    out = configscan.review(config(rules, extra=ALIASES + ifaces(opt2="", opt3="track6")))
+    severity, text = v6_findings(out)["v6"]
+    assert severity == "info" and "no IPv6 address" in text and "IPv4 only" in text
+    off = "<OPNsense><Interfaces><settings><disableipv6>1</disableipv6></settings></Interfaces></OPNsense>"
+    out = configscan.review(config(rules, extra=ALIASES + ifaces(opt2="track6", opt3="track6") + off))
+    assert v6_findings(out)["v6"][0] == "info" and out["coverage"]["ipv6_allowed"] is False
+    alone = configscan.review(config(rules, extra=ALIASES + ifaces(opt2="track6", opt3="")))
+    assert "no other internal network has IPv6" in v6_findings(alone)["v6"][1]
+
+
+def test_ipv6_isolation_between_ipv6_networks():
+    peers = ifaces(opt2="track6", opt3="track6", opt4="fd00:4::1")
+    ula = alias_xml("ULA", "network", "fc00::/7")
+    aliases = ALIASES.replace("</aliases>", ula + "</aliases>")
+    open46 = config(block_rule("b", "opt2", 1, "RFC1918") + open_rule("dual", "opt2", 2, ipp="inet46"),
+                    extra=aliases + peers)
+    out = configscan.review(open46)
+    sides = sorted(f["severity"] for f in out["findings"] if f["check"] == "wide_open_pass")
+    assert sides == ["info", "medium"]  # IPv4 side covered by RFC1918, IPv6 side open
+    assert v6_findings(out)["dual"][0] == "medium" and "IPv4 only" in v6_findings(out)["dual"][1]
+    by_name = config(block_rule("b3", "opt2", 1, "opt3", ipp="inet6") + block_rule("b4", "opt2", 2, "opt4", ipp="inet6")
+                     + open_rule("v6", "opt2", 3, ipp="inet6"), extra=aliases + peers)
+    assert v6_findings(configscan.review(by_name))["v6"][0] == "info"
+    by_ula = config(block_rule("u", "opt2", 1, "ULA", ipp="inet6") + open_rule("v6", "opt2", 2, ipp="inet6"),
+                    extra=aliases + peers)
+    out = configscan.review(by_ula)
+    severity, text = v6_findings(out)["v6"]
+    detail = next(f["detail"] for f in out["findings"] if f["rule"]["uuid"] == "v6")
+    assert severity == "low" and "ISP at run time" in text
+    assert detail["covered"] == ["opt4"] and detail["not_covered"] == ["opt3"]

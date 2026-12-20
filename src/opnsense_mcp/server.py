@@ -696,6 +696,10 @@ def opn_config_review(
     `coverage.wan_interface_found` says whether it was found and enabled. Pass rules from an interface to any
     destination are checked for isolation: earlier block rules on the same interface must cover the private
     ranges (network and host aliases are resolved from the alias section; other alias types are not read).
+    Rules are walked in pf order (`coverage.rule_order`: floating, interface groups, then the interface's own
+    rules, new-style before legacy) and only quick rules decide. IPv6 (inet6 and inet46 pass rules) is rated
+    from each interface's IPv6 setup; IPv4 block rules never count for IPv6. `rule_shadowed` reports a rule that
+    an earlier quick rule with another action always matches first.
     Management: web GUI and SSH settings (protocol, listen interfaces, SSH password and root login; nothing
     else under system is read) and pass rules to the firewall itself on any protocol and port, rated by whether
     the GUI or SSH listens on that interface. Outbound NAT rules and 1:1 NAT are only counted.

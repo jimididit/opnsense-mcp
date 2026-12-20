@@ -24,6 +24,7 @@ build/
 
 # Miscellaneous
 .cursor/
+.vscode/
 .claude/worktrees/
 .claude/settings.local.json
 .cursorindexingignore

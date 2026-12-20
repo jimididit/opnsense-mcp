@@ -45,8 +45,12 @@ _LEGACY_WARNING = (
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _INTERFACE_ADDRESS = re.compile(r"^(wan|lan|opt\d+)(ip)?$")
 # pf priority buckets from the 26.7 source (Plugin.php, FilterRuleField.php, filter.lib.inc): lower runs first.
-_FLOATING, _GROUP, _INTERFACE, _NOT_LOADED = 200000, 300000, 400000, 600000
-_IPV6_MODES = ("track6", "dhcp6", "slaac", "6rd", "6to4")
+# (600000, rules on an interface missing from the live config, is not used: VPN and plugin interfaces are added
+# to the live config at run time and need not be in the saved one.)
+_FLOATING, _GROUP, _INTERFACE = 200000, 300000, 400000
+# ipaddrv6 values written by interfaces.php besides a static address; linklocal gives no routed address.
+_IPV6_MODES = ("track6", "idassoc6", "dhcp6", "slaac", "6rd", "6to4", "pppoev6", "linklocal")
+_IPV6_NOT_ROUTED = ("none", "linklocal")
 # Match conditions this module does not read: an earlier rule that has one matches only part of the traffic.
 _NARROWING_TAGS = ("sched", "tagged", "os", "icmptype", "icmp6-type", "tcpflags1", "tcpflags2")
 _RULE_ORDER_NOTE = (
@@ -611,12 +615,12 @@ def interface_ipv6(root: Element) -> dict[str, tuple[str, Any]] | None:
         elif value in _IPV6_MODES:
             mode = value
         else:
-            mode = "static"
             try:
                 parsed = ipaddress.ip_network(f"{value}/{(child.findtext('subnetv6') or '128').strip()}", strict=False)
                 network = parsed if parsed.version == 6 else None
             except ValueError:
                 network = None
+            mode = "static" if network is not None else "unknown"  # not an address: treat as a run-time prefix
         modes[clean_text(child.tag, 20)] = (mode, network)
     return modes
 
@@ -639,14 +643,10 @@ def rule_bucket(rule: Rule, ctx: RuleContext) -> int:
         return _FLOATING
     if single in ctx.groups:
         return _GROUP + ctx.groups[single][1]
-    if ctx.configured is not None and single not in ctx.configured:
-        return _NOT_LOADED
     return _INTERFACE
 
 
 def _applies_on(rule: Rule, interface: str, ctx: RuleContext, bucket: int) -> bool:
-    if bucket == _NOT_LOADED:
-        return False
     if bucket == _FLOATING:
         if not rule.interfaces:
             return True
@@ -677,6 +677,35 @@ def _before(path: list[Rule], rule: Rule) -> list[Rule]:
         if other is rule:
             return path[:index]
     return []
+
+
+def _candidate_interfaces(rules: list[Rule], ctx: RuleContext) -> list[str]:
+    """Internal interfaces to walk: those named by rules plus the configured ones (floating rules with no interface
+    or an inverted list apply to them too)."""
+    named = {i for r in rules if not r.interface_not for i in r.interfaces}
+    return sorted((named | set(ctx.configured or ())) - {"wan"})
+
+
+def _merge_worst(found: dict[tuple[int, str], tuple[Finding, list[str]]], finding: Finding, interface: str) -> None:
+    """Keep one finding per floating or group rule and IP family: the worst over the interfaces it applies to."""
+    key = (id(finding.subject), str((finding.detail or {}).get("family", "IPv4")))
+    if key not in found:
+        found[key] = (finding, [interface])
+        return
+    current, interfaces = found[key]
+    worse = _SEVERITY_ORDER[finding.severity] < _SEVERITY_ORDER[current.severity]
+    found[key] = (finding if worse else current, interfaces + [interface])
+
+
+def _merged(found: dict[tuple[int, str], tuple[Finding, list[str]]]) -> list[Finding]:
+    out = []
+    for finding, interfaces in found.values():
+        detail = dict(finding.detail or {})
+        detail["rated_on_interfaces"] = interfaces
+        out.append(Finding(finding.check, finding.severity,
+                           "Floating or interface-group rule, rated on each interface it applies to (worst shown). "
+                           + finding.text, finding.subject, detail))
+    return out
 
 
 def _family_covers(early: Rule, family: str) -> bool:
@@ -1006,48 +1035,56 @@ def check_firewall_services_open(
 ) -> list[Finding]:
     """Enabled pass rules from a non-WAN interface to the firewall itself on any protocol and port. The web GUI and
     SSH are then reachable from that interface if they listen on it, unless an earlier quick rule on the same path
-    blocks that traffic first."""
+    blocks that traffic first. Floating and group rules to `(self)` are rated on each interface they apply to."""
     effective = settings or ManagementSettings("https", "", (), False, "", False, False, ())
-    findings = []
-    paths: dict[str, list[Rule]] = {}
-    for rule in rules:
-        if rule.floating or rule.interface_not or not rule.interfaces or "wan" in rule.interfaces:
-            continue
-        interface = rule.interfaces[0]
-        if not (
-            _owned_by(rule, interface, ctx)
-            and _is_pass_from_interface(rule, interface)
-            and rule.destination in ("(self)", f"{interface}ip") and not rule.destination_not
-            and _is_unrestricted(rule)
-        ):
-            continue
-        path = paths.setdefault(interface, rules_for_interface(rules, interface, ctx))
-        blocker = next((e for e in _before(path, rule) if _blocks_all_to_firewall(e, interface, rule)), None)
-        web = any(effective.web_reaches(i) for i in rule.interfaces)
-        ssh = any(effective.ssh_reaches(i) for i in rule.interfaces)
-        detail: dict[str, Any] = {
-            "web_gui_reachable": web, "ssh_reachable": ssh,
-            "web_gui_port": effective.web_port or "default", "ssh_port": effective.ssh_port or "22"}
-        if blocker is not None:
-            detail["earlier_block"] = {"origin": blocker.origin, "sequence": blocker.sequence,
-                                       "description": blocker.description}
-            findings.append(Finding(
-                "firewall_services_open", "info",
-                "Pass rule to the firewall itself on any protocol and port, but an earlier quick block rule on this "
-                "interface stops that traffic first, so this rule has no effect.", rule, detail))
-            continue
-        severity = "medium" if (web or ssh) and interface != "lan" else "low"
-        text = ("Pass rule to the firewall itself on any protocol and port: "
-                + ("the web GUI and SSH listen on this interface and are reachable from it."
-                   if web and ssh else
-                   "the web GUI listens on this interface and is reachable from it." if web else
-                   "SSH listens on this interface and is reachable from it." if ssh else
-                   "neither the web GUI nor SSH listens on this interface."))
-        if web or ssh:
-            text += (" No earlier quick rule on this interface blocks it." if rule.quick else
-                     " The rule is not quick, so a later matching rule decides instead.")
-        findings.append(Finding("firewall_services_open", severity, text, rule, detail))
-    return findings
+    findings: list[Finding] = []
+    shared: dict[tuple[int, str], tuple[Finding, list[str]]] = {}
+    for interface in _candidate_interfaces(rules, ctx):
+        path = rules_for_interface(rules, interface, ctx)
+        for rule in path:
+            owned = _owned_by(rule, interface, ctx)
+            if owned and (rule.interfaces[0] != interface or "wan" in rule.interfaces):
+                continue
+            targets = ("(self)", f"{interface}ip") if owned else ("(self)",)
+            if not (_is_pass_from_interface(rule, interface) and rule.destination in targets
+                    and not rule.destination_not and _is_unrestricted(rule)):
+                continue
+            finding = _services_finding(rule, interface, path, effective, owned)
+            if owned:
+                findings.append(finding)
+            else:
+                _merge_worst(shared, finding, interface)
+    return findings + _merged(shared)
+
+
+def _services_finding(
+    rule: Rule, interface: str, path: list[Rule], effective: ManagementSettings, owned: bool
+) -> Finding:
+    blocker = next((e for e in _before(path, rule) if _blocks_all_to_firewall(e, interface, rule)), None)
+    reach = rule.interfaces if owned else (interface,)
+    web = any(effective.web_reaches(i) for i in reach)
+    ssh = any(effective.ssh_reaches(i) for i in reach)
+    detail: dict[str, Any] = {
+        "web_gui_reachable": web, "ssh_reachable": ssh,
+        "web_gui_port": effective.web_port or "default", "ssh_port": effective.ssh_port or "22"}
+    if blocker is not None:
+        detail["earlier_block"] = {"origin": blocker.origin, "sequence": blocker.sequence,
+                                   "description": blocker.description}
+        return Finding(
+            "firewall_services_open", "info",
+            "Pass rule to the firewall itself on any protocol and port, but an earlier quick block rule on this "
+            "interface stops that traffic first, so this rule has no effect.", rule, detail)
+    severity = "medium" if (web or ssh) and interface != "lan" else "low"
+    text = ("Pass rule to the firewall itself on any protocol and port: "
+            + ("the web GUI and SSH listen on this interface and are reachable from it."
+               if web and ssh else
+               "the web GUI listens on this interface and is reachable from it." if web else
+               "SSH listens on this interface and is reachable from it." if ssh else
+               "neither the web GUI nor SSH listens on this interface."))
+    if web or ssh:
+        text += (" No earlier quick rule on this interface blocks it." if rule.quick else
+                 " The rule is not quick, so a later matching rule decides instead.")
+    return Finding("firewall_services_open", severity, text, rule, detail)
 
 
 def aliases(root: Element) -> dict[str, Alias]:
@@ -1154,10 +1191,10 @@ def check_wide_open_pass(
     (floating, group, then the interface's own rules). IPv4: the earlier enabled quick block rules must together
     cover 10/8, 172.16/12 and 192.168/16; earlier pass rules to specific destinations are listed because they are
     exceptions. IPv6 (for inet6 and inet46 rules): see `_ipv6_isolation_finding`. Floating and group pass rules are
-    not rated themselves; their blocks count for the interfaces they apply to."""
-    findings = []
-    interfaces = sorted({i for r in rules if not r.interface_not for i in r.interfaces if i != "wan"})
-    for interface in interfaces:
+    rated on every interface they apply to; one finding per rule and family keeps the worst."""
+    findings: list[Finding] = []
+    shared: dict[tuple[int, str], tuple[Finding, list[str]]] = {}
+    for interface in _candidate_interfaces(rules, ctx):
         blocks: list[Rule] = []
         blocks6: list[Rule] = []
         exceptions: list[Rule] = []
@@ -1174,14 +1211,18 @@ def check_wide_open_pass(
                 if rule.quick:
                     exceptions.append(rule)
                 continue
-            if not _owned_by(rule, interface, ctx):
-                continue
             family = rule.ipprotocol or "inet46"
+            rated = []
             if family in ("inet", "inet46"):
-                findings.append(_isolation_finding(rule, interface, blocks, exceptions, known))
+                rated.append(_isolation_finding(rule, interface, blocks, exceptions, known))
             if family in ("inet6", "inet46"):
-                findings.append(_ipv6_isolation_finding(rule, interface, blocks6, blocks, ctx, known))
-    return findings
+                rated.append(_ipv6_isolation_finding(rule, interface, blocks6, blocks, ctx, known))
+            if _owned_by(rule, interface, ctx):
+                findings += rated
+            else:
+                for finding in rated:
+                    _merge_worst(shared, finding, interface)
+    return findings + _merged(shared)
 
 
 def _ipv6_isolation_finding(
@@ -1202,11 +1243,12 @@ def _ipv6_isolation_finding(
         return Finding("wide_open_pass", "info", lead + "IPv6 is disabled on this firewall, so no IPv6 traffic "
                        "passes." + v4_note, rule, detail)
     detail["interface_ipv6"] = modes[interface][0]
-    if modes[interface][0] == "none":
-        return Finding("wide_open_pass", "info", lead + "this interface has no IPv6 address, so the rule passes no "
-                       "routed IPv6 traffic today; it would if IPv6 were added to this interface." + v4_note,
+    if modes[interface][0] in _IPV6_NOT_ROUTED:
+        return Finding("wide_open_pass", "info", lead + "this interface has no routed IPv6 address, so the rule "
+                       "passes no routed IPv6 traffic today; it would if IPv6 were added to this interface." + v4_note,
                        rule, detail)
-    others = {name: mode for name, (mode, _) in modes.items() if name not in (interface, "wan") and mode != "none"}
+    others = {name: mode for name, (mode, _) in modes.items()
+              if name not in (interface, "wan") and mode not in _IPV6_NOT_ROUTED}
     if not others:
         return Finding("wide_open_pass", "info", lead + "no other internal network has IPv6, so there is nothing "
                        "internal to reach over IPv6." + v4_note, rule, detail)
@@ -1391,7 +1433,7 @@ def check_rule_shadowed(rules: list[Rule], ctx: RuleContext = _NO_CONTEXT) -> li
     all of its traffic and has a different action (pass versus block or reject). Same-action duplicates are not
     reported."""
     findings = []
-    for interface in sorted({i for r in rules if not r.interface_not for i in r.interfaces}):
+    for interface in sorted(set(_candidate_interfaces(rules, ctx)) | {"wan"}):
         path = rules_for_interface(rules, interface, ctx)
         for index, rule in enumerate(path):
             if not rule.enabled or rule.interfaces != (interface,) or not _owned_by(rule, interface, ctx):
@@ -1521,10 +1563,11 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
             "rule_order": _RULE_ORDER_NOTE,
             "floating_rules": buckets.count(_FLOATING),
             "group_rules": sum(1 for b in buckets if _GROUP <= b < _INTERFACE),
-            # floating and group pass rules are not rated by the isolation check themselves
-            "floating_rules_skipped": sum(1 for b in buckets if _FLOATING <= b < _INTERFACE),
             "non_quick_rules": sum(1 for r in rules if r.enabled and not r.quick),
-            "rules_not_loaded": buckets.count(_NOT_LOADED),
+            # VPN or plugin interface (added at run time), or an interface that is not configured: not checked
+            "rules_on_unrecognised_interfaces": sum(
+                1 for r in rules if ctx.configured is not None and len(r.interfaces) == 1
+                and r.interfaces[0] not in ctx.configured and r.interfaces[0] not in ctx.groups),
             "ipv6_allowed": ctx.ipv6_allowed,
             "port_forwards": len(forwards),
             "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",

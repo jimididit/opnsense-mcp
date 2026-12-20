@@ -364,12 +364,14 @@ def test_wide_open_pass_rates_port_limited_any_destination_rules():
     assert "specific protocols or ports" in web["text"] and web["rule"]["destination_port"] == "443"
 
 
-def test_wide_open_pass_skips_legacy_floating_rules_and_counts_them():
+def test_wide_open_pass_rates_a_legacy_floating_rule_once_over_its_interfaces():
     xml = config("", legacy=legacy(interface="opt2,opt3", dest="<any/>", protocol="", extra="<floating>yes</floating>")
                  + legacy(interface="opt2", dest="<any/>", protocol="", descr="normal"))
     out = configscan.review(xml)
-    found = [f["rule"]["description"] for f in out["findings"] if f["check"] == "wide_open_pass"]
-    assert found == ["normal"] and out["coverage"]["floating_rules_skipped"] == 1
+    found = {f["rule"]["description"]: f for f in out["findings"] if f["check"] == "wide_open_pass"}
+    assert sorted(found) == ["normal", "old rule"] and out["coverage"]["floating_rules"] == 1
+    assert found["old rule"]["detail"]["rated_on_interfaces"] == ["opt2", "opt3"]
+    assert found["old rule"]["text"].startswith("Floating or interface-group rule")
 
 
 def mgmt(web="<protocol>https</protocol><interfaces>lan</interfaces>", ssh="<enabled>enabled</enabled>"):
@@ -750,8 +752,10 @@ def test_new_style_rule_on_two_interfaces_is_floating_and_its_block_counts_for_b
     xml = config(block_rule("float_block", "opt2,opt3", 100, "RFC1918") + open_rule("float_open", "opt4,opt5", 200)
                  + open_rule("p2", "opt2", 300) + open_rule("p3", "opt3", 300), extra=ALIASES)
     out = configscan.review(xml)
-    assert checks(out, "wide_open_pass") == {"p2": "info", "p3": "info"}
-    assert out["coverage"]["floating_rules"] == 2 and out["coverage"]["floating_rules_skipped"] == 2
+    assert checks(out, "wide_open_pass") == {"p2": "info", "p3": "info", "float_open": "medium"}
+    assert out["coverage"]["floating_rules"] == 2
+    floating = next(f for f in out["findings"] if f["rule"]["uuid"] == "float_open")
+    assert floating["detail"]["rated_on_interfaces"] == ["opt4", "opt5"]
 
 
 def test_only_quick_blocks_count_and_legacy_floating_defaults_to_not_quick():
@@ -769,15 +773,16 @@ def test_only_quick_blocks_count_and_legacy_floating_defaults_to_not_quick():
     assert checks(out, "wide_open_pass") == {"open": "medium"} and out["coverage"]["non_quick_rules"] == 1
 
 
-def test_interface_group_rules_apply_to_members_and_unconfigured_new_style_rules_are_not_loaded():
+def test_interface_group_rules_apply_to_members_and_unrecognised_interfaces_are_counted():
     groups = "<ifgroups><ifgroupentry><ifname>VLANS</ifname><members>opt2 opt3</members></ifgroupentry></ifgroups>"
     xml = config(open_rule("ghost", "opt9", 1),
                  legacy=legacy_rule("gb", "VLANS", type_="block", dest="<network>RFC1918</network>")
                  + legacy_rule("o2", "opt2") + legacy_rule("o4", "opt4"),
                  extra=ALIASES + groups + ifaces(opt2="", opt3="", opt4=""))
     out = configscan.review(xml)
-    assert checks(out, "wide_open_pass") == {"o2": "info", "o4": "medium"}
-    assert (out["coverage"]["group_rules"], out["coverage"]["rules_not_loaded"]) == (1, 1)
+    # opt9 is not in <interfaces> (a VPN or plugin interface, or not configured): still checked, and counted
+    assert checks(out, "wide_open_pass") == {"o2": "info", "o4": "medium", "ghost": "medium"}
+    assert (out["coverage"]["group_rules"], out["coverage"]["rules_on_unrecognised_interfaces"]) == (1, 1)
 
 
 def test_rule_shadowed_needs_an_earlier_quick_rule_with_another_action_that_covers_it():
@@ -817,7 +822,7 @@ def test_ipv6_isolation_when_interfaces_have_no_ipv6_or_ipv6_is_disabled():
     rules = open_rule("v6", "opt2", 2, ipp="inet6") + block_rule("b", "opt2", 1, "RFC1918")
     out = configscan.review(config(rules, extra=ALIASES + ifaces(opt2="", opt3="track6")))
     severity, text = v6_findings(out)["v6"]
-    assert severity == "info" and "no IPv6 address" in text and "IPv4 only" in text
+    assert severity == "info" and "no routed IPv6 address" in text and "IPv4 only" in text
     off = "<OPNsense><Interfaces><settings><disableipv6>1</disableipv6></settings></Interfaces></OPNsense>"
     out = configscan.review(config(rules, extra=ALIASES + ifaces(opt2="track6", opt3="track6") + off))
     assert v6_findings(out)["v6"][0] == "info" and out["coverage"]["ipv6_allowed"] is False
@@ -845,3 +850,28 @@ def test_ipv6_isolation_between_ipv6_networks():
     detail = next(f["detail"] for f in out["findings"] if f["rule"]["uuid"] == "v6")
     assert severity == "low" and "ISP at run time" in text
     assert detail["covered"] == ["opt4"] and detail["not_covered"] == ["opt3"]
+
+
+def test_floating_pass_rules_to_the_firewall_and_to_any_are_rated():
+    everywhere = mgmt(web="<protocol>https</protocol>", ssh="<enabled>enabled</enabled>")
+    to_fw = rule("fw_float", interface="opt2,opt3", seq="1", source="any", dest="(self)", port="", proto="any")
+    out = configscan.review(config(to_fw, extra=everywhere))
+    services = [f for f in out["findings"] if f["check"] == "firewall_services_open"]
+    assert [(f["rule"]["uuid"], f["severity"]) for f in services] == [("fw_float", "medium")]
+    assert services[0]["detail"]["rated_on_interfaces"] == ["opt2", "opt3"]
+    # a floating quick pass to any runs before the interface's own RFC1918 block, so the block does not help
+    early = config(open_rule("float_any", "opt2,opt3", 1) + block_rule("b2", "opt2", 2, "RFC1918")
+                   + open_rule("own", "opt2", 3), extra=ALIASES)
+    assert checks(configscan.review(early), "wide_open_pass") == {"float_any": "medium", "own": "info"}
+
+
+def test_unknown_or_link_local_ipv6_modes_are_never_treated_as_static_prefixes():
+    peers = ifaces(opt2="track6", opt3="idassoc6", opt4="newmode", opt5="linklocal")
+    xml = config(open_rule("v6", "opt2", 1, ipp="inet6"), extra=ALIASES + peers)
+    out = configscan.review(xml)
+    severity, text = v6_findings(out)["v6"]
+    detail = next(f["detail"] for f in out["findings"] if f["rule"]["uuid"] == "v6")
+    assert severity == "medium" and "ISP at run time" in text
+    assert detail["other_ipv6_interfaces"] == {"opt3": "idassoc6", "opt4": "unknown"}
+    lone = config(open_rule("ll", "opt5", 1, ipp="inet6"), extra=ALIASES + peers)
+    assert v6_findings(configscan.review(lone))["ll"][0] == "info"

@@ -960,7 +960,7 @@ def test_one_to_one_skips_disabled_outbound_only_and_internal_rules_and_notes_ne
     text = next(f["text"] for f in out["findings"] if f["check"] == "one_to_one_exposure")
     assert "16 addresses" in text and "reflection is enabled" in text
     cov = out["coverage"]["nat"]
-    assert cov["one_to_one"] == {"enabled": 3, "disabled": 1, "outbound_only": 1}
+    assert cov["one_to_one"] == {"enabled": 3, "disabled": 1, "outbound_only": 1, "not_rated_internal": 1}
 
 
 def test_npt_rules_are_counted_only():
@@ -968,3 +968,26 @@ def test_npt_rules_are_counted_only():
            '<rule uuid="n2"><enabled>0</enabled><interface>lan</interface><source_net>fd01::/64</source_net></rule>')
     out = configscan.review(nat_config(npt=npt))
     assert out["coverage"]["nat"]["npt"] == {"enabled": 1, "disabled": 1} and nat_findings(out) == []
+
+
+def test_one_to_one_ignores_pass_rules_to_the_firewall_and_rates_other_uplinks():
+    one = one_to_one("one")
+    own = configscan.review(nat_config(rule("vpn", dest="wanip", port="51820", proto="UDP")
+                                       + rule("svc", dest="(self)", port="", proto="any"), ones=one))
+    assert nat_findings(own) == [("one_to_one_exposure", "info", "one")]
+    second = ("<interfaces><wan><if>em0</if><ipaddr>dhcp</ipaddr></wan>"
+              "<opt1><if>em2</if><ipaddr>203.0.113.2</ipaddr><gateway>WAN2_GW</gateway></opt1></interfaces>")
+    out = configscan.review(nat_config(rule("all2", interface="opt1", dest="any", port="", proto="any"),
+                                       ones=one_to_one("two", interface="opt1"), extra=second))
+    assert nat_findings(out) == [("one_to_one_exposure", "medium", "two")]
+    assert "Earlier block rules are not checked" in out["findings"][0]["text"]
+
+
+def test_source_nat_on_tunnels_gateways_and_unconfigured_interfaces_is_not_rated():
+    ifs = ("<interfaces><wan><if>em0</if><ipaddr>dhcp</ipaddr></wan><opt1><if>wg0</if><ipaddr>10.64.0.2</ipaddr></opt1>"
+           "<opt2><if>em3</if><ipaddr>10.2.0.1</ipaddr></opt2><opt3><if>em4</if><ipaddr>10.3.0.1</ipaddr></opt3>"
+           "</interfaces><gateways><gateway_item><interface>opt2</interface><name>GW2</name></gateway_item></gateways>")
+    rules = (snat("tunnel", interface="opt1") + snat("gw", interface="opt2") + snat("vpn", interface="wireguard")
+             + snat("inner", interface="opt3"))
+    out = configscan.review(nat_config(mode="hybrid", snats=rules, extra=ifs))
+    assert nat_findings(out) == [("nat_outbound_internal", "low", "inner")]

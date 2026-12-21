@@ -37,3 +37,9 @@ AGENTS.md
 CLAUDE.md
 evals/report_*.md
 .mcp.json
+
+# Maintainer tools tied to the lab (kept local, not published)
+scripts/smoke_lab.py
+scripts/find_unparsed.py
+scripts/run_eval.ps1
+evals/

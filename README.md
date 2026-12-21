@@ -157,14 +157,11 @@ uv run mypy src
 uv run pip-audit
 ```
 
-Tests mock the HTTP layer and need no firewall. Helper scripts (they take `--env PATH` for a settings file):
+Tests mock the HTTP layer and need no firewall.
 
-- `scripts/smoke_lab.py <tool> ['{"arg": "value"}']`: run one tool against a test firewall and print the result.
-- `scripts/review_config_file.py <config.xml>`: run the configuration or access review on a downloaded
-  configuration backup, offline.
-- `scripts/find_unparsed.py`: list firewall log lines the parser does not understand.
-- `scripts/run_eval.ps1 -Set <name> -EvaluationPy <path>`: run an evaluation set from `evals/` with the
-  `mcp-builder` evaluation harness; writes and probes are forced off for the run.
+`scripts/review_config_file.py <config.xml>` runs the configuration review on a downloaded configuration backup,
+offline (`--access` for the access review, `--shape` for element names only). It needs no API key and prints
+findings, never configuration values.
 
 ## Credits
 

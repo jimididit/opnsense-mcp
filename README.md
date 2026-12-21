@@ -83,7 +83,7 @@ readable only by you. Never commit a filled-in copy.
 | `OPNSENSE_ALLOW_SENSITIVE` | `false` | Reserved; no tool uses it yet |
 
 For a **read-only** firewall, leave every `OPNSENSE_WRITE_*` variable out and keep `OPNSENSE_ALLOW_WRITES=false`.
-The write tools are still listed, but they refuse.
+The write tools are then not listed at all.
 
 ## Using it from an MCP client
 
@@ -143,7 +143,8 @@ configuration, which the server blocks. Leave out the privileges of the tools yo
 
 ## Tools
 
-28 tools.
+28 tools. The write and probe tools are listed only when their gate is open in the settings (a write tool
+only for its own scope), so a read-only setup shows 23.
 
 - **Status and network:** `opn_system_status`, `opn_services`, `opn_gateways`, `opn_interfaces`,
   `opn_interface_stats`, `opn_arp`, `opn_ndp`, `opn_pf_states`.

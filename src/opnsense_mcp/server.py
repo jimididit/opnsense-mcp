@@ -17,7 +17,7 @@ from pydantic import Field
 
 from . import access, configscan, writes
 from .api_client import ApiError, OPNsenseAPI
-from .config import load_server_config
+from .config import Config, ConfigError, load_server_config
 from .logparse import Aggregator, PassReview
 from .sanitize import clean_text
 
@@ -1527,7 +1527,30 @@ def opn_ids_rules_summary(
     }
 
 
+# Tools behind a gate. They are left out of the tool list when their gate is closed in the settings, so a read-only
+# setup does not offer tools that can only refuse. The gates themselves stay in api_client.py and still apply.
+_PLAN_TOOLS = {"alias_entries": "opn_plan_alias_entry", "rule_toggle": "opn_plan_rule_toggle"}
+_PROBE_TOOLS = ("opn_ping", "opn_traceroute")
+
+
+def _closed_gate_tools(config: Config | None) -> list[str]:
+    """Names of the gated tools whose gate is closed in these settings (all of them when there are no settings)."""
+    scopes = config.write_scopes if config is not None and config.allow_writes else frozenset()
+    hidden = [name for scope, name in _PLAN_TOOLS.items() if scope not in scopes]
+    if not scopes:
+        hidden.append("opn_apply_plan")
+    if config is None or not config.allow_probes:
+        hidden.extend(_PROBE_TOOLS)
+    return hidden
+
+
 def main() -> None:
+    try:
+        config: Config | None = load_server_config()
+    except ConfigError:
+        config = None  # the read tools stay listed; their first call reports the settings problem
+    for name in _closed_gate_tools(config):
+        mcp.local_provider.remove_tool(name)
     mcp.run(transport="stdio")
 
 

@@ -9,7 +9,6 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastmcp import Context, FastMCP
@@ -18,7 +17,7 @@ from pydantic import Field
 
 from . import access, configscan, writes
 from .api_client import ApiError, OPNsenseAPI
-from .config import load_config
+from .config import load_server_config
 from .logparse import Aggregator, PassReview
 from .sanitize import clean_text
 
@@ -40,8 +39,7 @@ _api: OPNsenseAPI | None = None
 def _get_api() -> OPNsenseAPI:
     global _api
     if _api is None:
-        root = Path(__file__).resolve().parents[2]
-        _api = OPNsenseAPI(load_config(dotenv_path=root / ".env"))
+        _api = OPNsenseAPI(load_server_config())
     return _api
 
 

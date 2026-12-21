@@ -1,7 +1,9 @@
-"""Configuration from environment variables, with an optional project .env file.
+"""Configuration from environment variables, with an optional settings file.
 
-Real environment variables win over .env. Credentials never appear in repr()
-or in error messages.
+The MCP client sets the variables (its `env` block). A settings file in .env format is read only when
+OPNSENSE_ENV_FILE names it (an absolute path); the server never looks for one on its own, so a client entry
+without settings fails to start instead of picking up another firewall's keys. Real environment variables win
+over the file. Credentials never appear in repr() or in error messages.
 """
 
 from __future__ import annotations
@@ -126,7 +128,8 @@ def load_config(
     key = env.get("OPNSENSE_API_KEY", "").strip()
     secret = env.get("OPNSENSE_API_SECRET", "").strip()
     if not url or not key or not secret:
-        raise ConfigError("OPNSENSE_URL, OPNSENSE_API_KEY and OPNSENSE_API_SECRET are required")
+        raise ConfigError("OPNSENSE_URL, OPNSENSE_API_KEY and OPNSENSE_API_SECRET are required (set them in the"
+                          " client's env, or name a settings file with OPNSENSE_ENV_FILE)")
     if not url.startswith("https://"):
         raise ConfigError("OPNSENSE_URL must start with https://")
     if not url.endswith("/api"):
@@ -160,3 +163,20 @@ def load_config(
         write_scopes=parse_write_scopes(env.get("OPNSENSE_WRITE_SCOPES", "")),
         write_hosts=parse_write_hosts(env.get("OPNSENSE_WRITE_HOSTS", "")),
     )
+
+
+ENV_FILE_VAR = "OPNSENSE_ENV_FILE"
+
+
+def load_server_config(environ: Mapping[str, str] | None = None) -> Config:
+    """The running server's settings: the environment, plus the file OPNSENSE_ENV_FILE names, if any."""
+    env = os.environ if environ is None else environ
+    name = env.get(ENV_FILE_VAR, "").strip()
+    if not name:
+        return load_config(env)
+    path = Path(name)
+    if not path.is_absolute():
+        raise ConfigError("OPNSENSE_ENV_FILE must be an absolute path")
+    if not path.is_file():
+        raise ConfigError("OPNSENSE_ENV_FILE does not point to a file")
+    return load_config(env, dotenv_path=path)

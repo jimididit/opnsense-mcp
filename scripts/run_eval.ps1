@@ -22,6 +22,6 @@ $env:PYTHONUTF8 = '1'
 Push-Location $repo
 try {
     uv run --no-project --with-requirements (Join-Path (Split-Path $EvaluationPy) 'requirements.txt') python $EvaluationPy (Join-Path $repo "evals\$file") `
-        -t stdio -c $server -m $Model -e OPNSENSE_ALLOW_WRITES=false OPNSENSE_ALLOW_PROBES=false -o $report
+        -t stdio -c $server -m $Model -e "OPNSENSE_ENV_FILE=$(Join-Path $repo '.env')" OPNSENSE_ALLOW_WRITES=false OPNSENSE_ALLOW_PROBES=false -o $report
 } finally { Pop-Location }
 Write-Host "Report: $report"

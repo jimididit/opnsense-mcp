@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from opnsense_mcp import api_client as ac
-from opnsense_mcp.config import Config, ConfigError, load_config
+from opnsense_mcp.config import Config, ConfigError, load_config, load_server_config
 from opnsense_mcp.redaction import RedactionError, redact_config_xml
 
 CFG = Config(url="https://x/api", api_key="K", api_secret="S")
@@ -19,6 +19,35 @@ def test_config_requires_https_and_api_suffix():
     with pytest.raises(ConfigError):
         load_config({**base, "OPNSENSE_URL": "https://h"})
     assert load_config({**base, "OPNSENSE_URL": "https://h/api/"}).verify is True
+
+
+def test_server_config_reads_no_file_unless_named(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("OPNSENSE_URL=https://lab/api\nOPNSENSE_API_KEY=k\nOPNSENSE_API_SECRET=s\n")
+    with pytest.raises(ConfigError, match="OPNSENSE_ENV_FILE"):
+        load_server_config({})  # a .env in the working directory is not picked up
+    env = {"OPNSENSE_URL": "https://fw/api", "OPNSENSE_API_KEY": "k", "OPNSENSE_API_SECRET": "s"}
+    c = load_server_config(env)
+    assert c.url == "https://fw/api" and c.allow_writes is False and c.write_api_key == ""
+
+
+def test_server_config_named_file_and_env_wins(tmp_path):
+    f = tmp_path / "fw.env"
+    f.write_text("OPNSENSE_URL=https://fw/api\nOPNSENSE_API_KEY=k\nOPNSENSE_API_SECRET=s\n"
+                 "OPNSENSE_ALLOW_WRITES=true\n")
+    c = load_server_config({"OPNSENSE_ENV_FILE": str(f)})
+    assert c.url == "https://fw/api" and c.allow_writes is True
+    c = load_server_config({"OPNSENSE_ENV_FILE": str(f), "OPNSENSE_ALLOW_WRITES": "false"})
+    assert c.allow_writes is False
+
+
+def test_server_config_rejects_bad_file_names(tmp_path):
+    with pytest.raises(ConfigError, match="absolute"):
+        load_server_config({"OPNSENSE_ENV_FILE": "fw.env"})
+    with pytest.raises(ConfigError, match="does not point to a file"):
+        load_server_config({"OPNSENSE_ENV_FILE": str(tmp_path / "missing.env")})
+    with pytest.raises(ConfigError, match="does not point to a file"):
+        load_server_config({"OPNSENSE_ENV_FILE": str(tmp_path)})
 
 
 def test_secrets_not_in_repr():

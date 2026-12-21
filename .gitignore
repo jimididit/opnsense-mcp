@@ -36,3 +36,4 @@ docs/
 AGENTS.md
 CLAUDE.md
 evals/report_*.md
+.mcp.json

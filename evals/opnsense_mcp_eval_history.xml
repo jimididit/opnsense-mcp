@@ -8,7 +8,7 @@
   Answers were computed from live lab output on 2026-12-21 (OPNsense 26.7.11p3) with opn_config_history (41
   revisions), opn_config_review and opn_firewall_rules.
 
-  Stability: the lab's backup count is 500 and the history holds 41 revisions, so the 2026-12-15 and 2026-12-21
+  Stability: questions on 2026-12-21 are bounded at 01:00 UTC because later revisions were added that day (the approval dialog test at 01:14). The lab's backup count is 500 and the history holds 41 revisions, so the 2026-12-15 and 2026-12-21
   revisions stay for a long time. Questions 8 to 10 also rest on the current configuration (outbound NAT mode
   automatic, no 1:1 rules, the WAN rule "mcp toggle test" disabled): changing those on the lab changes the answers.
   Whole-second times are the `time` field; `epoch` carries the fraction.
@@ -27,15 +27,15 @@
     <answer>4</answer>
   </qa_pair>
   <qa_pair>
-    <question>Among the configuration revisions saved on 2026-12-21 (UTC), which one has the largest configuration file size? Answer with its UTC time in the form HH:MM:SS.</question>
+    <question>Among the configuration revisions saved between 2026-12-21 00:00:00 UTC (included) and 01:00:00 UTC (excluded), which one has the largest configuration file size? Answer with its UTC time in the form HH:MM:SS.</question>
     <answer>00:09:14</answer>
   </qa_pair>
   <qa_pair>
-    <question>Using the whole-second revision times, what is the longest gap in seconds between two consecutive configuration revisions saved on 2026-12-21 (UTC)? Answer with a number.</question>
+    <question>Using the whole-second revision times, what is the longest gap in seconds between two consecutive configuration revisions saved between 2026-12-21 00:00:00 UTC (included) and 01:00:00 UTC (excluded)? Answer with a number.</question>
     <answer>218</answer>
   </qa_pair>
   <qa_pair>
-    <question>Take the last configuration revision saved before 2026-12-21 and the newest revision saved on 2026-12-21 (UTC). By how many bytes does the newest one's file size differ from the earlier one's (newest minus earlier)? Answer with a signed number.</question>
+    <question>Take the last configuration revision saved before 2026-12-21 and the newest revision saved before 2026-12-21 01:00:00 UTC. By how many bytes does the newest one's file size differ from the earlier one's (newest minus earlier)? Answer with a signed number.</question>
     <answer>-26</answer>
   </qa_pair>
   <qa_pair>

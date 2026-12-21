@@ -15,12 +15,23 @@ approval step. Two active probes (ping, traceroute) have their own gate.
 ## Requirements
 
 - OPNsense 26.7.x with an API key for a dedicated user (see [Firewall user and privileges](#firewall-user-and-privileges)).
-- Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+- [uv](https://docs.astral.sh/uv/). It installs Python 3.11 or newer itself if none is present.
 - An MCP client that runs stdio servers (Claude Code, Claude Desktop, or another).
 - For the write actions only: a client that supports MCP elicitation (the approval dialog). Claude Code does,
   in the CLI and in the desktop app.
 
 ## Install
+
+Install the `opnsense-mcp` command from a release tag (replace `v0.1.0` with the release you want):
+
+```
+uv tool install git+https://github.com/jimididit/opnsense-mcp@v0.1.0
+```
+
+uv puts the command in its tool folder (`uv tool dir --bin` prints it; `uv tool update-shell` adds that folder to
+`PATH`). Upgrade by installing a newer tag with `--force`; remove with `uv tool uninstall opnsense-mcp`.
+
+From a local clone instead (for development):
 
 ```
 git clone https://github.com/jimididit/opnsense-mcp
@@ -29,7 +40,7 @@ uv venv --python 3.12
 uv pip install -e .
 ```
 
-The server command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-mcp.exe`).
+The command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-mcp.exe`).
 
 ## Configuration
 
@@ -60,19 +71,22 @@ The write tools are still listed, but they refuse.
 
 ## Using it from an MCP client
 
-Add one client entry per firewall. Claude Code, available in every folder:
+Add one client entry per firewall, each with its own settings file. To have writes only when you want them, use
+two entries for the same firewall: a read-only one for daily use, and one with the write settings that you enable
+only for maintenance. Claude Code, available in every folder:
 
 ```
-claude mcp add opnsense-<name> --scope user -e OPNSENSE_ENV_FILE=/absolute/path/to/<name>.env -- /path/to/opnsense-mcp/.venv/bin/opnsense-mcp
+claude mcp add opnsense-<name> --scope user -e OPNSENSE_ENV_FILE=/absolute/path/to/<name>.env -- opnsense-mcp
 ```
 
-Claude Desktop or another client: add the same command and `env` to its MCP configuration, for example:
+Claude Desktop or another client: add the command and `env` to its MCP configuration. Desktop apps may not see
+your shell's `PATH`, so give the full path of the command (`uv tool dir --bin` shows the folder), for example:
 
 ```json
 {
   "mcpServers": {
     "opnsense-<name>": {
-      "command": "/path/to/opnsense-mcp/.venv/bin/opnsense-mcp",
+      "command": "/full/path/to/opnsense-mcp",
       "env": { "OPNSENSE_ENV_FILE": "/absolute/path/to/<name>.env" }
     }
   }

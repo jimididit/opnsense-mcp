@@ -24,6 +24,7 @@ import ipaddress
 import logging
 import posixpath
 import re
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -80,6 +81,42 @@ class ProbeRefused(ApiError):
 
 class WriteRefused(ApiError):
     """A write was refused by a gate, the input policy or the budget. The message names the rule, never a secret."""
+
+
+# OpenSSL verify codes (x509_vfy.h) that point at a cause the user can fix.
+_CERT_NAME_CODES = {62, 64}  # hostname mismatch, IP address mismatch
+_CERT_TIME_CODES = {9, 10}  # not yet valid, expired
+_CERT_TRUST_CODES = {2, 18, 19, 20, 21}  # issuer unknown, self-signed, untrusted chain
+
+
+def transport_error_message(exc: httpx.HTTPError) -> str:
+    """A message naming the likely cause of a failed request. Built from the exception type and the TLS verify
+    code only, never from the exception text (which can echo addresses or server data)."""
+    name = type(exc).__name__
+    cause: BaseException | None = exc
+    while cause is not None and not isinstance(cause, ssl.SSLCertVerificationError):
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        code = cause.verify_code
+        if code in _CERT_TRUST_CODES:
+            return (f"TLS certificate check failed ({name}): the firewall's certificate is not signed by a CA this "
+                    "server trusts. Set the firewall's CA certificate (OPNSENSE_CA_BUNDLE, or the CA certificate "
+                    "setting of the Claude Desktop extension).")
+        if code in _CERT_NAME_CODES:
+            return (f"TLS certificate check failed ({name}): the address in the firewall URL is not one of the "
+                    "names in the firewall's certificate. Use an address the certificate lists, or add this one "
+                    "to its alternative names.")
+        if code in _CERT_TIME_CODES:
+            return (f"TLS certificate check failed ({name}): the firewall's certificate has expired or is not "
+                    "valid yet. Renew it on the firewall, or check this computer's clock.")
+        return f"TLS certificate check failed ({name}): the firewall's certificate was rejected."
+    if isinstance(exc, httpx.TimeoutException):
+        return (f"request timed out ({name}): the firewall did not answer. Check the address, the network path "
+                "(VPN) and that a firewall rule allows this computer to reach the web GUI port.")
+    if isinstance(exc, httpx.ConnectError):
+        return (f"could not connect to the firewall ({name}): check the address and port, the network path (VPN) "
+                "and that a firewall rule allows this computer to reach the web GUI port.")
+    return f"request failed: {name}"
 
 
 @dataclass(frozen=True)
@@ -342,7 +379,7 @@ class OPNsenseAPI:
             else:
                 resp = use.request(method, path, json=json, timeout=timeout)
         except httpx.HTTPError as exc:
-            raise ApiError(f"request failed: {type(exc).__name__}") from None
+            raise ApiError(transport_error_message(exc)) from None
         if resp.status_code in (401, 403):
             raise ApiError(f"HTTP {resp.status_code}: check API user, privileges and Source Networks")
         if resp.status_code >= 400:
@@ -636,7 +673,7 @@ class OPNsenseAPI:
                     chunks.append(chunk)
                 filename = _header_filename(resp.headers.get("content-disposition", ""))
         except httpx.HTTPError as exc:
-            raise ApiError(f"request failed: {type(exc).__name__}") from None
+            raise ApiError(transport_error_message(exc)) from None
         try:
             text = b"".join(chunks).decode("utf-8")
         except UnicodeDecodeError:

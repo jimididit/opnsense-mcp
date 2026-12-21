@@ -55,14 +55,25 @@ def _as_bool(value: Any) -> bool:
 
 @mcp.tool(annotations=_READ_ONLY)
 def opn_system_status() -> dict[str, Any]:
-    """Firmware/version info for the firewall (read-only). Needs 'System: Firmware'."""
+    """Firmware version and update status of the firewall (read-only). Needs 'System: Firmware'.
+
+    Update availability is known only after an update check ran on the firewall (status "none" means none has);
+    this server never starts one, because a check is an action on the firewall, not a read.
+    """
     data = _as_dict(_get_api().call("firmware_status"))
     product = data.get("product")
-    return {
+    result: dict[str, Any] = {
         "version": product.get("product_version") if isinstance(product, dict) else None,
         "status": data.get("status"),
         "status_msg": data.get("status_msg"),
     }
+    if data.get("status") == "none":
+        result["update_check"] = (
+            "No update check has run on the firewall since its last restart or update, so whether an update is "
+            "available is unknown. This server cannot start one. Start it in the web GUI (System > Firmware > "
+            "Status > Check for updates), or schedule one (System > Settings > Cron); the next status call then "
+            "reports the result.")
+    return result
 
 
 @mcp.tool(annotations=_READ_ONLY)

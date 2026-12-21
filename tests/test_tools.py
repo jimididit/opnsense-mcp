@@ -23,7 +23,17 @@ def use_api(monkeypatch):
 def test_system_status_reads_product_version(use_api):
     use_api(lambda r: httpx.Response(200, json={
         "product": {"product_version": "26.7.11p1"}, "status": "none", "status_msg": "m"}))
-    assert server.opn_system_status() == {"version": "26.7.11p1", "status": "none", "status_msg": "m"}
+    out = server.opn_system_status()
+    assert {k: out[k] for k in ("version", "status", "status_msg")} == {
+        "version": "26.7.11p1", "status": "none", "status_msg": "m"}
+    assert "Check for updates" in out["update_check"]
+
+
+def test_system_status_after_a_check_has_no_hint(use_api):
+    use_api(lambda r: httpx.Response(200, json={
+        "product": {"product_version": "26.7.11p1"}, "status": "update", "status_msg": "There are 3 updates."}))
+    out = server.opn_system_status()
+    assert out["status"] == "update" and "update_check" not in out
 
 
 def test_system_status_rejects_non_object(use_api):

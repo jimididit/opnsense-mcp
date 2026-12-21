@@ -3,12 +3,12 @@
 # Writes and probes are forced off for the server it starts, so an eval can never change the firewall.
 #
 #   $env:ANTHROPIC_API_KEY = '...'   # owner, in their own terminal
-#   ./scripts/run_eval.ps1 -Set history
+#   ./scripts/run_eval.ps1 -Set history -EvaluationPy <path to mcp-builder>/scripts/evaluation.py
 #
 param(
     [ValidateSet('basic', 'hard', '3', 'access', 'history')] [string] $Set = 'history',
     [string] $Model = 'claude-sonnet-5-5',
-    [string] $EvaluationPy = (Join-Path $env:LOCALAPPDATA 'Claude-Data\claude_pzs8sxrjxfjjc\local-agent-mode-sessions\skills-plugin\cf01a15d-de4a-4df0-8601-f81256312e52\ea5a03cc-59f9-40a8-a4bb-c2d2d5602a85\skills\mcp-builder\scripts\evaluation.py')
+    [Parameter(Mandatory)] [string] $EvaluationPy  # path to evaluation.py of the mcp-builder skill
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot

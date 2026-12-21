@@ -63,7 +63,7 @@
     "ca_certificate": {
       "type": "file",
       "title": "Firewall CA certificate",
-      "description": "The certificate (PEM, certificate only, no private key) of the authority that issued the firewall's web GUI certificate. Leave empty only if the firewall's certificate is trusted by this computer already.",
+      "description": "The certificate (PEM, certificate only, no private key) of the authority that issued the firewall's web GUI certificate. Required unless that certificate comes from a public CA such as Let's Encrypt. A CA imported into Windows or macOS is not used.",
       "required": false
     }
   },

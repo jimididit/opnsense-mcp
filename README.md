@@ -46,7 +46,8 @@ The command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-m
 
 Each release can carry `opnsense-mcp-readonly-<version>.mcpb`, a Claude Desktop extension. Open it with Claude
 Desktop to install; it asks for the firewall API URL, the API key and secret (stored in the system's credential
-store) and, optionally, the firewall's CA certificate file. Claude Desktop installs Python and the dependencies
+store) and the firewall's CA certificate file, which is required unless the firewall's certificate comes from a
+public CA such as Let's Encrypt (a CA imported into the operating system is not used). Claude Desktop installs Python and the dependencies
 itself. This bundle cannot change the firewall: writes and probes are switched off and it offers no setting to
 switch them on, and it never turns certificate checks off (use the CA certificate for a self-signed firewall).
 

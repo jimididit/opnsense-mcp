@@ -23,7 +23,7 @@ approval step. Two active probes (ping, traceroute) have their own gate.
 ## Install
 
 ```
-git clone <this repository>
+git clone https://github.com/jimididit/opnsense-mcp
 cd opnsense-mcp
 uv venv --python 3.12
 uv pip install -e .

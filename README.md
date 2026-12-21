@@ -170,3 +170,7 @@ Tests mock the HTTP layer and need no firewall. Helper scripts (they take `--env
 
 The design is adapted from [lucamarien/opnsense-mcp-server](https://github.com/lucamarien/opnsense-mcp-server)
 (MIT).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

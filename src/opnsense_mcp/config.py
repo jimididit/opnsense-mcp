@@ -2,7 +2,7 @@
 
 The MCP client sets the variables (its `env` block). A settings file in .env format is read only when
 OPNSENSE_ENV_FILE names it (an absolute path); the server never looks for one on its own, so a client entry
-without settings fails to start instead of picking up another firewall's keys. Real environment variables win
+without settings fails on every tool call instead of picking up another firewall's keys. Real environment variables win
 over the file. Credentials never appear in repr() or in error messages.
 """
 

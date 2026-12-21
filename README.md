@@ -46,7 +46,7 @@ The command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-m
 
 The server reads its settings from environment variables. The MCP client sets them, either directly (its `env`
 block) or by naming a settings file with `OPNSENSE_ENV_FILE` (absolute path, `.env` format). The server never
-looks for a settings file on its own: with no settings it refuses to start. Variables set in the environment win
+looks for a settings file on its own: with no settings every tool call fails with a message saying so. Variables set in the environment win
 over the file.
 
 Use one settings file per firewall. Copy `.env.example`, fill it in, and keep it outside the repository and

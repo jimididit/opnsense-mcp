@@ -42,6 +42,22 @@ uv pip install -e .
 
 The command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-mcp.exe`).
 
+### Claude Desktop bundle (read-only)
+
+Each release can carry `opnsense-mcp-readonly-<version>.mcpb`, a Claude Desktop extension. Open it with Claude
+Desktop to install; it asks for the firewall API URL, the API key and secret (stored in the system's credential
+store) and, optionally, the firewall's CA certificate file. Claude Desktop installs Python and the dependencies
+itself. This bundle cannot change the firewall: writes and probes are switched off and it offers no setting to
+switch them on, and it never turns certificate checks off (use the CA certificate for a self-signed firewall).
+
+Build it from a clone (needs Node.js for `npx`):
+
+```
+uv run python packaging/build_mcpb.py
+npx @anthropic-ai/mcpb validate build/mcpb/manifest.json
+npx @anthropic-ai/mcpb pack build/mcpb dist/opnsense-mcp-readonly-<version>.mcpb
+```
+
 ## Configuration
 
 The server reads its settings from environment variables. The MCP client sets them, either directly (its `env`

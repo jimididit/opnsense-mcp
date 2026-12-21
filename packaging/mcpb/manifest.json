@@ -1,0 +1,76 @@
+{
+  "manifest_version": "0.4",
+  "name": "opnsense-mcp-readonly",
+  "display_name": "OPNsense (read-only)",
+  "version": "0.0.0",
+  "description": "Read-only access to an OPNsense firewall: status, firewall logs, IDS alerts and reports. Makes no changes.",
+  "long_description": "Lets Claude read an OPNsense 26.7 firewall through its REST API with a read-only API key: system status, interfaces, firewall log summaries, allowed traffic, intrusion detection (Suricata) alerts and their summaries. This bundle cannot change the firewall: writes and active probes are switched off and cannot be switched on. Give the API key's group only the privileges for the tools you want (see the project README).",
+  "author": {
+    "name": "jimididit",
+    "url": "https://github.com/jimididit"
+  },
+  "homepage": "https://github.com/jimididit/opnsense-mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jimididit/opnsense-mcp"
+  },
+  "license": "MIT",
+  "keywords": ["opnsense", "firewall", "ids", "suricata", "security"],
+  "server": {
+    "type": "uv",
+    "entry_point": "src/opnsense_mcp/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "--frozen", "--no-dev", "opnsense-mcp"],
+      "env": {
+        "OPNSENSE_URL": "${user_config.firewall_url}",
+        "OPNSENSE_API_KEY": "${user_config.api_key}",
+        "OPNSENSE_API_SECRET": "${user_config.api_secret}",
+        "OPNSENSE_CA_BUNDLE": "${user_config.ca_certificate}",
+        "OPNSENSE_VERIFY_SSL": "true",
+        "OPNSENSE_ENV_FILE": "",
+        "OPNSENSE_ALLOW_WRITES": "false",
+        "OPNSENSE_WRITE_SCOPES": "",
+        "OPNSENSE_WRITE_HOSTS": "",
+        "OPNSENSE_WRITE_API_KEY": "",
+        "OPNSENSE_WRITE_API_SECRET": "",
+        "OPNSENSE_ALLOW_PROBES": "false",
+        "OPNSENSE_PROBE_ALLOW": ""
+      }
+    }
+  },
+  "user_config": {
+    "firewall_url": {
+      "type": "string",
+      "title": "Firewall API URL",
+      "description": "The firewall's API address, for example https://10.0.10.1/api (must start with https:// and end with /api).",
+      "required": true
+    },
+    "api_key": {
+      "type": "string",
+      "title": "API key",
+      "description": "Key of the read-only API user (System > Access > Users).",
+      "required": true,
+      "sensitive": true
+    },
+    "api_secret": {
+      "type": "string",
+      "title": "API secret",
+      "description": "Secret of the same API key.",
+      "required": true,
+      "sensitive": true
+    },
+    "ca_certificate": {
+      "type": "file",
+      "title": "Firewall CA certificate",
+      "description": "The certificate (PEM, certificate only, no private key) of the authority that issued the firewall's web GUI certificate. Leave empty only if the firewall's certificate is trusted by this computer already.",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32", "darwin"],
+    "runtimes": {
+      "python": ">=3.11"
+    }
+  }
+}

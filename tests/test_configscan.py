@@ -37,7 +37,9 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     out = configscan.review(xml)
     cov = out["coverage"]
     assert (cov["rules_analysed"], cov["mvc_rules"], cov["legacy_rules"]) == (5, 5, 0)
-    assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "wan_block_bogons",
+    assert cov["checks_run"] == ["pass_rule_logging_off", "wan_pass_rule", "port_forward", "one_to_one_exposure",
+                                 "nat_manual_rules_ignored", "nat_outbound_off", "nat_outbound_internal",
+                                 "wan_block_bogons",
                                  "wan_block_private", "wide_open_pass", "rule_shadowed", "firewall_services_open", "ssh_settings",
                                  "webgui_settings", "admin_without_second_factor", "user_api_keys", "user_ssh_keys",
                                  "default_block_logging", "remote_logging", "lockout_protection", "dns_listen",
@@ -46,9 +48,9 @@ def test_logging_off_on_wan_is_medium_and_internal_is_info_and_secrets_never_app
     assert cov["management_settings_found"] is False
     assert cov["wan_interface_found"] is False
     assert "warning" not in cov and any("NAT" in item for item in cov["not_analysed"])
-    assert (cov["port_forwards"], cov["one_to_one_nat_rules"]) == (0, 0)
+    assert (cov["port_forwards"], cov["nat"]["one_to_one"]["enabled"], cov["nat"]["npt"]["enabled"]) == (0, 0, 0)
     assert cov["wan_interfaces_assumed"] == ["wan"]
-    assert cov["outbound_nat"] == {"mode": "unset", "rules": 0}
+    assert cov["nat"]["outbound"]["mode"] == "automatic" and cov["nat"]["outbound"]["manual_rules_enabled"] == 0
     first, second = logging_only(out)
     assert (first["severity"], first["rule"]["uuid"], first["rule"]["source"]) == ("medium", "u2", "192.168.91.1")
     assert first["rule"]["destination_port"] == "8081" and first["rule"]["description"].startswith("TEMP mcp")
@@ -205,7 +207,7 @@ def test_port_forward_layout_from_the_lab_and_severities():
     assert pf_findings(out) == {"auto": "high", "registered": "high", "manual": "medium", "alias": "medium", "limited": "low",
                                 "redirect": "info"}
     cov = out["coverage"]
-    assert cov["port_forwards"] == 8 and cov["outbound_nat"] == {"mode": "automatic", "rules": 0}
+    assert cov["port_forwards"] == 8 and cov["nat"]["outbound"]["mode"] == "automatic"
     first = next(f for f in out["findings"] if f["port_forward"]["uuid"] == "auto")
     pf = first["port_forward"]
     assert (pf["source"], pf["destination"], pf["destination_port"], pf["target"], pf["local_port"]) == (
@@ -214,7 +216,7 @@ def test_port_forward_layout_from_the_lab_and_severities():
     assert "TOPSECRET" not in str(out)
 
 
-def test_port_forward_older_stored_form_and_negation_and_1to1_counts():
+def test_port_forward_older_stored_form_and_negation_and_legacy_outbound_counts():
     older = ('<rule><interface>wan</interface><protocol>tcp</protocol><source><any/></source>'
              '<destination><address>203.0.113.1</address><port>2222</port></destination><target>10.0.0.5</target>'
              '<local-port>22</local-port><descr>old</descr><associated-rule-id>nat_abc123</associated-rule-id></rule>')
@@ -227,8 +229,11 @@ def test_port_forward_older_stored_form_and_negation_and_1to1_counts():
     assert forwards["old"]["port_forward"]["source"] == "any"
     assert forwards["fwd"]["severity"] == "high" and forwards["fwd"]["port_forward"]["source_not"] is True
     assert forwards["fwd"]["port_forward"]["rule_link"] == "registered"
-    assert out["coverage"]["one_to_one_nat_rules"] == 1
-    assert out["coverage"]["outbound_nat"] == {"mode": "hybrid", "rules": 1}
+    # no code in 26.7 reads a legacy nat/onetoone; legacy outbound rules are counted, not rated
+    nat_cov = out["coverage"]["nat"]
+    assert nat_cov["one_to_one"]["enabled"] == 0
+    assert (nat_cov["outbound"]["mode"], nat_cov["outbound"]["legacy_rules_enabled"]) == ("hybrid", 1)
+    assert not [f for f in out["findings"] if f["check"].startswith("nat_")]
 
 
 def iface(**tags):
@@ -875,3 +880,91 @@ def test_unknown_or_link_local_ipv6_modes_are_never_treated_as_static_prefixes()
     assert detail["other_ipv6_interfaces"] == {"opt3": "idassoc6", "opt4": "unknown"}
     lone = config(open_rule("ll", "opt5", 1, ipp="inet6"), extra=ALIASES + peers)
     assert v6_findings(configscan.review(lone))["ll"][0] == "info"
+
+
+# NAT (26.7 Filter model: snatrules and onetoone layouts confirmed on the lab 2026-12-20; NPT from source).
+def snat(uuid, *, interface="wan", enabled="1", nonat="0", source="lan"):
+    return (f'<rule uuid="{uuid}"><enabled>{enabled}</enabled><nonat>{nonat}</nonat><sequence>1</sequence>'
+            f"<interface>{interface}</interface><ipprotocol>inet</ipprotocol><protocol>any</protocol>"
+            f"<source_net>{source}</source_net><source_not>0</source_not><destination_net>any</destination_net>"
+            f"<destination_not>0</destination_not><target></target><description>s {uuid}</description></rule>")
+
+
+def one_to_one(uuid, *, internal="192.168.71.250", external="192.0.2.50", enabled="1", type_="binat",
+               interface="wan", reflection=""):
+    return (f'<rule uuid="{uuid}"><enabled>{enabled}</enabled><sequence>1</sequence><interface>{interface}</interface>'
+            f"<type>{type_}</type><source_net>{internal}</source_net><source_not>0</source_not>"
+            f"<destination_net>any</destination_net><destination_not>0</destination_not><external>{external}</external>"
+            f"<natreflection>{reflection}</natreflection><description>o {uuid}</description></rule>")
+
+
+def nat_config(rules="", *, mode="", snats="", ones="", npt="", extra=""):
+    model = (f"<OPNsense><Firewall><Filter><snatrules>{snats}</snatrules><onetoone>{ones}</onetoone>"
+             f"<npt>{npt}</npt></Filter></Firewall></OPNsense>")
+    outbound = f"<nat><outbound><mode>{mode}</mode></outbound></nat>" if mode else ""
+    return config(rules, extra=outbound + model + extra)
+
+
+def nat_findings(out):
+    return sorted((f["check"], f["severity"], f["nat"].get("uuid", "-")) for f in out["findings"] if "nat" in f)
+
+
+def test_outbound_nat_mode_against_manual_rules():
+    rules = snat("on") + snat("off", enabled="0")
+    assert nat_findings(configscan.review(nat_config(snats=rules))) == [("nat_manual_rules_ignored", "info", "-")]
+    assert nat_findings(configscan.review(nat_config(mode="hybrid", snats=rules))) == []
+    assert nat_findings(configscan.review(nat_config(mode="disabled"))) == [("nat_outbound_off", "info", "-")]
+    assert nat_findings(configscan.review(nat_config(mode="advanced", snats=snat("off", enabled="0")))) == [
+        ("nat_outbound_off", "info", "-")]
+    out = configscan.review(nat_config(mode="advanced", snats=rules))
+    assert nat_findings(out) == [] and out["coverage"]["nat"]["outbound"] == {
+        "mode": "advanced", "manual_rules_enabled": 1, "manual_rules_disabled": 1, "legacy_rules_enabled": 0,
+        "legacy_rules_disabled": 0, "automatic_rules": configscan._AUTOMATIC_SNAT_NOTE}
+
+
+def test_source_nat_on_an_internal_interface_is_low_unless_it_is_an_uplink():
+    uplinks = ("<interfaces><wan><if>x</if><ipaddr>dhcp</ipaddr></wan><opt1><if>y</if><ipaddr>dhcp</ipaddr></opt1>"
+               "<opt2><if>z</if><ipaddr>10.0.0.1</ipaddr><gateway>GW2</gateway></opt2>"
+               "<opt3><if>v</if><ipaddr>10.3.0.1</ipaddr></opt3></interfaces>")
+    rules = (snat("w") + snat("o1", interface="opt1") + snat("o2", interface="opt2") + snat("o3", interface="opt3")
+             + snat("exempt", interface="opt3", nonat="1") + snat("idle", interface="lan", enabled="0"))
+    out = configscan.review(nat_config(mode="hybrid", snats=rules, extra=uplinks))
+    assert nat_findings(out) == [("nat_outbound_internal", "low", "o3")]
+    assert out["findings"][0]["nat"]["type"] == "source_nat"
+
+
+def test_one_to_one_is_rated_by_the_wan_pass_rules_that_reach_the_internal_host():
+    one = one_to_one("one")
+    none = configscan.review(nat_config(rule("lan_ok", interface="lan", dest="any"), ones=one))
+    assert nat_findings(none) == [("one_to_one_exposure", "info", "one")]
+    wide = configscan.review(nat_config(rule("all", dest="any", port="", proto="any"), ones=one))
+    assert nat_findings(wide) == [("one_to_one_exposure", "medium", "one")]
+    limited = configscan.review(nat_config(rule("web", dest="192.168.71.0/24", port="443"), ones=one))
+    finding = next(f for f in limited["findings"] if f["check"] == "one_to_one_exposure")
+    assert finding["severity"] == "low" and finding["detail"]["pass_rules_reaching"][0]["sequence"] == "1"
+    elsewhere = configscan.review(nat_config(rule("other", dest="10.9.9.9", port="", proto="any"), ones=one))
+    assert nat_findings(elsewhere) == [("one_to_one_exposure", "info", "one")]
+    alias = configscan.review(nat_config(rule("feed", dest="FEED", port="", proto="any"), ones=one, extra=ALIASES))
+    found = next(f for f in alias["findings"] if f["check"] == "one_to_one_exposure")
+    assert found["severity"] == "low" and found["detail"]["pass_rules_unknown"]
+    by_alias = configscan.review(nat_config(rule("priv", dest="RFC1918", port="", proto="any"), ones=one,
+                                            extra=ALIASES))
+    assert nat_findings(by_alias) == [("one_to_one_exposure", "medium", "one")]
+
+
+def test_one_to_one_skips_disabled_outbound_only_and_internal_rules_and_notes_networks():
+    ones = (one_to_one("off", enabled="0") + one_to_one("outonly", type_="nat") + one_to_one("lan", interface="lan")
+            + one_to_one("net", internal="192.168.71.0/28", external="192.0.2.0/28", reflection="enable"))
+    out = configscan.review(nat_config(ones=ones))
+    assert nat_findings(out) == [("one_to_one_exposure", "info", "net")]
+    text = next(f["text"] for f in out["findings"] if f["check"] == "one_to_one_exposure")
+    assert "16 addresses" in text and "reflection is enabled" in text
+    cov = out["coverage"]["nat"]
+    assert cov["one_to_one"] == {"enabled": 3, "disabled": 1, "outbound_only": 1}
+
+
+def test_npt_rules_are_counted_only():
+    npt = ('<rule uuid="n1"><enabled>1</enabled><interface>lan</interface><source_net>fd00::/64</source_net></rule>'
+           '<rule uuid="n2"><enabled>0</enabled><interface>lan</interface><source_net>fd01::/64</source_net></rule>')
+    out = configscan.review(nat_config(npt=npt))
+    assert out["coverage"]["nat"]["npt"] == {"enabled": 1, "disabled": 1} and nat_findings(out) == []

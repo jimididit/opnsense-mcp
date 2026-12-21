@@ -25,12 +25,24 @@ _MVC_RULES = "OPNsense/Firewall/Filter/rules/rule"
 _LEGACY_RULES = "filter/rule"
 _TEXT_MAX = 80
 _NAT_RULES = "nat/rule"
+# Source NAT, 1:1 NAT and NPTv6 rules of the 26.7 Filter model (GUI pages under Firewall > NAT; layout confirmed on
+# the lab for source NAT and 1:1). Legacy nat/outbound/rule is still rendered by filter.inc and is only counted.
+_SNAT_RULES = "OPNsense/Firewall/Filter/snatrules/rule"
+_ONE_TO_ONE_RULES = "OPNsense/Firewall/Filter/onetoone/rule"
+_NPT_RULES = "OPNsense/Firewall/Filter/npt/rule"
+_LEGACY_SNAT_RULES = "nat/outbound/rule"
+_OUTBOUND_MODES = ("automatic", "hybrid", "advanced", "disabled")
+_DYNAMIC_IPV4 = ("dhcp", "pppoe", "pptp", "l2tp")
+_AUTOMATIC_SNAT_NOTE = ("Automatic outbound NAT rules are generated at run time (automatic and hybrid modes): IPv4 "
+                        "only, on every interface that has a gateway, for the networks of interfaces without one, "
+                        "127.0.0.0/8 and OpenVPN tunnel networks. They are not stored and not listed here.")
 _WAN_IDENTIFIERS = ("wan",)
 _ALIAS_PATH = "OPNsense/Firewall/Alias/aliases/alias"
 _LEGACY_ALIAS_PATH = "aliases/alias"
 _PRIVATE_RANGES = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _NOT_ANALYSED = (
-    "outbound NAT rules", "1:1 NAT rules",
+    "automatic outbound NAT rules (generated at run time)", "NPTv6 rules (counted only)",
+    "legacy outbound NAT rules (counted only)", "order between source NAT, 1:1 NAT and port forwards",
     "automatic and system rules (anti-lockout, bogon and private-network blocks, port-forward passes)",
     "whether a later rule overrides a non-quick rule", "pass rules with specific destinations",
     "settings other than web GUI, SSH, default-block logging, remote syslog, lockout protection, DNS listen "
@@ -167,6 +179,62 @@ class PortForward:
             "log": self.log,
             "description": self.description,
         }
+
+
+@dataclass(frozen=True)
+class NatRule:
+    """A source NAT rule (origin "snat") or 1:1 NAT rule (origin "onetoone") of the 26.7 Filter model."""
+
+    origin: str
+    uuid: str
+    sequence: str
+    enabled: bool
+    interface: str
+    ipprotocol: str
+    source: str
+    source_not: bool
+    destination: str
+    destination_not: bool
+    translation: str  # source NAT: target ("" = interface address); 1:1: the external address or network
+    kind: str  # source NAT: "nat" or "nonat" (do not NAT); 1:1: "binat" or "nat" (outbound only)
+    reflection: str
+    description: str
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "type": "source_nat" if self.origin == "snat" else "one_to_one",
+            "uuid": self.uuid,
+            "sequence": self.sequence,
+            "enabled": self.enabled,
+            "interface": self.interface,
+            "ipprotocol": self.ipprotocol,
+            "source": self.source,
+            "source_not": self.source_not,
+            "destination": self.destination,
+            "destination_not": self.destination_not,
+            ("target" if self.origin == "snat" else "external"): self.translation or "interface address",
+            "kind": self.kind,
+            **({"reflection": self.reflection or "default"} if self.origin == "onetoone" else {}),
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
+class OutboundNat:
+    """The outbound (source) NAT mode and rule counts."""
+
+    mode: str
+    rules_enabled: int
+    rules_disabled: int
+    legacy_enabled: int
+    legacy_disabled: int
+    origin: str = "nat_settings"
+    sequence: str = "0"
+
+    def summary(self) -> dict[str, Any]:
+        return {"mode": self.mode, "manual_rules_enabled": self.rules_enabled,
+                "manual_rules_disabled": self.rules_disabled, "legacy_rules_enabled": self.legacy_enabled,
+                "legacy_rules_disabled": self.legacy_disabled}
 
 
 @dataclass(frozen=True)
@@ -362,11 +430,13 @@ class Finding:
     check: str
     severity: str
     text: str
-    subject: Rule | PortForward | WanInterface | ManagementSettings | SystemSettings | UserAccount | IdsSettings
+    subject: (Rule | PortForward | NatRule | OutboundNat | WanInterface | ManagementSettings | SystemSettings
+              | UserAccount | IdsSettings)
     detail: dict[str, Any] | None = None
 
     def output(self) -> dict[str, Any]:
-        key = {PortForward: "port_forward", WanInterface: "interface", ManagementSettings: "management",
+        key = {PortForward: "port_forward", NatRule: "nat", OutboundNat: "nat", WanInterface: "interface",
+               ManagementSettings: "management",
                SystemSettings: "settings", UserAccount: "user", IdsSettings: "ids"}.get(
             type(self.subject), "rule")
         out = {"check": self.check, "severity": self.severity, "text": self.text, key: self.subject.summary()}
@@ -529,6 +599,56 @@ def port_forwards(root: Element) -> list[PortForward]:
             )
         )
     return forwards
+
+
+def nat_rules(root: Element) -> list[NatRule]:
+    """Source NAT and 1:1 NAT rules of the 26.7 Filter model, in stored order."""
+    found = []
+    for path, origin in ((_SNAT_RULES, "snat"), (_ONE_TO_ONE_RULES, "onetoone")):
+        for el in root.findall(path):
+            if origin == "snat":
+                translation, kind = _text(el, "target", 64), "nonat" if _flag(el, "nonat") else "nat"
+            else:
+                translation, kind = _text(el, "external", 64), (_text(el, "type", 10) or "binat").lower()
+            found.append(NatRule(
+                origin=origin,
+                uuid=clean_text(el.get("uuid", ""), 36),
+                sequence=_text(el, "sequence", 10),
+                enabled=(el.findtext("enabled") or "1").strip() != "0",
+                interface=_text(el, "interface", 20) or ("" if origin == "snat" else "wan"),
+                ipprotocol=_text(el, "ipprotocol", 10) or "inet",
+                source=_text(el, "source_net", 64) or "any",
+                source_not=_flag(el, "source_not"),
+                destination=_text(el, "destination_net", 64) or "any",
+                destination_not=_flag(el, "destination_not"),
+                translation=translation,
+                kind=kind,
+                reflection=_text(el, "natreflection", 10) if origin == "onetoone" else "",
+                description=_text(el, "description"),
+            ))
+    return found
+
+
+def outbound_nat(root: Element, rules: list[NatRule]) -> OutboundNat:
+    """The mode is stored only in nat/outbound/mode (the model's snat_mode is volatile); empty means automatic."""
+    mode = (root.findtext("nat/outbound/mode") or "").strip().lower() or "automatic"
+    legacy = root.findall(_LEGACY_SNAT_RULES)
+    legacy_disabled = sum(1 for el in legacy if _legacy_flag(el, "disabled"))
+    snat = [r for r in rules if r.origin == "snat"]
+    return OutboundNat(mode if mode in _OUTBOUND_MODES else clean_text(mode, 20),
+                       sum(1 for r in snat if r.enabled), sum(1 for r in snat if not r.enabled),
+                       len(legacy) - legacy_disabled, legacy_disabled)
+
+
+def uplink_interfaces(root: Element) -> frozenset[str]:
+    """Interfaces that can have a gateway: the WAN, any with a stored gateway, and any with a dynamic IPv4 setup
+    (whose gateway is learned at run time)."""
+    found = set(_WAN_IDENTIFIERS)
+    ifs = root.find("interfaces")
+    for child in ifs if ifs is not None else []:
+        if (child.findtext("gateway") or "").strip() or (child.findtext("ipaddr") or "").strip() in _DYNAMIC_IPV4:
+            found.add(child.tag)
+    return frozenset(found)
 
 
 def wan_interfaces(root: Element) -> list[WanInterface]:
@@ -1407,6 +1527,99 @@ def check_port_forward(forwards: list[PortForward]) -> list[Finding]:
     return findings
 
 
+def check_outbound_nat(outbound: OutboundNat, rules: list[NatRule], uplinks: frozenset[str]) -> list[Finding]:
+    """Outbound NAT mode against the manual rules, and manual source NAT on internal interfaces."""
+    findings = []
+    manual = outbound.rules_enabled + outbound.legacy_enabled
+    if outbound.mode in ("automatic", "disabled") and manual:
+        findings.append(Finding(
+            "nat_manual_rules_ignored", "info",
+            f"Outbound NAT is in {outbound.mode} mode, so the enabled manual outbound NAT rules are not used "
+            "(they apply only in hybrid and manual mode).", outbound))
+    if outbound.mode == "disabled" or (outbound.mode == "advanced" and not manual):
+        findings.append(Finding(
+            "nat_outbound_off", "info",
+            "Outbound NAT is " + ("disabled" if outbound.mode == "disabled" else "in manual mode with no enabled rule")
+            + ": traffic from internal networks leaves with its internal source address, which is normal only "
+            "when those networks use routed public addresses.", outbound))
+    if outbound.mode in ("hybrid", "advanced"):
+        for rule in rules:
+            if rule.origin == "snat" and rule.enabled and rule.kind == "nat" and rule.interface not in uplinks:
+                findings.append(Finding(
+                    "nat_outbound_internal", "low",
+                    "Source NAT rule on an interface without a gateway: traffic leaving through it shows the "
+                    "firewall's address instead of the real source, which hides who sent it from logs and rules "
+                    "on the other side. Ignore if this interface is an uplink.", rule))
+    return findings
+
+
+def _internal_networks(value: str, known: dict[str, Alias]) -> tuple[list[Any], bool]:
+    """Networks of a 1:1 internal side, and whether that was fully resolved."""
+    networks, unresolved = _destination_networks(value, known)
+    return networks, bool(networks) and not unresolved
+
+
+def _pass_reaches(rule: Rule, internal: list[Any], known: dict[str, Alias]) -> str:
+    """Does a WAN pass rule's destination include the 1:1 internal side? yes, no or unknown."""
+    if _address_kind(rule.destination, rule.destination_not) == "any":
+        return "yes"
+    if not internal:
+        return "unknown"
+    networks, unresolved = _destination_networks(rule.destination, known)
+    if any(n.version == i.version and i.subnet_of(n) for i in internal for n in networks):
+        return "yes"
+    return "unknown" if unresolved or not networks else "no"
+
+
+def check_one_to_one(nat: list[NatRule], rules: list[Rule], known: dict[str, Alias]) -> list[Finding]:
+    """Enabled 1:1 (binat) rules on the WAN, rated by the enabled WAN pass rules whose destination includes the
+    internal side: 1:1 NAT adds no pass rule of its own, and filter rules see the internal address. Earlier block
+    rules are not taken into account."""
+    findings = []
+    wan_pass = [r for r in rules if r.enabled and r.action == "pass" and r.direction != "out" and r.applies_to_wan()]
+    for one in nat:
+        if one.origin != "onetoone" or not one.enabled or one.kind != "binat" or one.interface not in _WAN_IDENTIFIERS:
+            continue
+        internal, resolved = _internal_networks(one.source, known) if not one.source_not else ([], False)
+        reach: dict[str, list[Rule]] = {"yes": [], "unknown": []}
+        for rule in wan_pass:
+            verdict = _pass_reaches(rule, internal if resolved else [], known)
+            if verdict in reach:
+                reach[verdict].append(rule)
+        open_rules = [r for r in reach["yes"] if _address_kind(r.source, r.source_not) == "any" and _is_unrestricted(r)]
+        if open_rules:
+            severity, text = "medium", ("1:1 NAT maps a public address to an internal host, and a WAN pass rule "
+                                        "from any source on any protocol and port lets everything through to it.")
+        elif reach["yes"]:
+            severity, text = "low", ("1:1 NAT maps a public address to an internal host; WAN pass rules let some "
+                                     "traffic through to it (limited by source, protocol or port).")
+        elif reach["unknown"]:
+            severity, text = "low", ("1:1 NAT maps a public address to an internal host; whether WAN pass rules "
+                                     "reach it could not be decided (alias, interface network or unresolved "
+                                     "internal side): check them.")
+        else:
+            severity, text = "info", ("1:1 NAT maps a public address to an internal host, but no WAN pass rule "
+                                      "lets traffic in to it: translation only.")
+        size = max((n.num_addresses for n in internal), default=1)
+        detail: dict[str, Any] = {
+            "pass_rules_reaching": [_rule_ref(r) for r in reach["yes"]][:20],
+            "pass_rules_unknown": [_rule_ref(r) for r in reach["unknown"]][:20],
+            "internal_addresses": size if resolved else "not resolved",
+        }
+        if resolved and size > 1:
+            text += f" The rule maps a whole network ({size} addresses)."
+        if one.reflection == "enable":
+            text += " NAT reflection is enabled for it."
+        findings.append(Finding("one_to_one_exposure", severity, text, one, detail))
+    return findings
+
+
+def _rule_ref(rule: Rule) -> dict[str, Any]:
+    return {"origin": rule.origin, "sequence": rule.sequence, "source": rule.source,
+            "destination": rule.destination, "protocol": rule.protocol, "port": rule.destination_port,
+            "description": rule.description}
+
+
 def _side_covers(addr: str, negated: bool, port: str, other_addr: str, other_negated: bool, other_port: str) -> bool:
     address = (addr == "any" and not negated) or (addr == other_addr and negated == other_negated)
     return address and (not port or port == other_port)
@@ -1474,7 +1687,13 @@ RULE_CHECKS = (
     ("pass_rule_logging_off", check_pass_rule_logging_off),
     ("wan_pass_rule", check_wan_pass_rule),
 )
-NAT_CHECKS = (("port_forward", check_port_forward),)
+NAT_CHECKS = (
+    ("port_forward", check_port_forward),
+    ("one_to_one_exposure", check_one_to_one),
+    ("nat_manual_rules_ignored", check_outbound_nat),
+    ("nat_outbound_off", check_outbound_nat),
+    ("nat_outbound_internal", check_outbound_nat),
+)
 ISOLATION_CHECKS = (("wide_open_pass", check_wide_open_pass), ("rule_shadowed", check_rule_shadowed))
 MANAGEMENT_CHECKS = (
     ("firewall_services_open", check_firewall_services_open),
@@ -1519,6 +1738,8 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     old_rules = legacy_rules(root)
     rules = new_rules + old_rules
     forwards = port_forwards(root)
+    nats = nat_rules(root)
+    outbound = outbound_nat(root, nats)
     wans = wan_interfaces(root)
     known_aliases = aliases(root)
     management = management_settings(root)
@@ -1531,7 +1752,9 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
     present = {tag.lower() for tag in (e.tag for e in root.iter()) if isinstance(tag, str)}
     findings = sorted(
         [f for _, rule_check in RULE_CHECKS for f in rule_check(rules)]
-        + [f for _, nat_check in NAT_CHECKS for f in nat_check(forwards)]
+        + check_port_forward(forwards)
+        + check_one_to_one(nats, rules, known_aliases)
+        + check_outbound_nat(outbound, nats, uplink_interfaces(root))
         + check_wan_interface_blocking(wans)
         + check_wide_open_pass(rules, known_aliases, ctx)
         + check_rule_shadowed(rules, ctx)
@@ -1570,9 +1793,18 @@ def review(xml_text: str, max_findings: int = 100) -> dict[str, Any]:
                 and r.interfaces[0] not in ctx.configured and r.interfaces[0] not in ctx.groups),
             "ipv6_allowed": ctx.ipv6_allowed,
             "port_forwards": len(forwards),
-            "outbound_nat": {"mode": _text(root, "nat/outbound/mode", 20) or "unset",
-                             "rules": len(root.findall("nat/outbound/rule"))},
-            "one_to_one_nat_rules": len(root.findall("nat/onetoone")),
+            "nat": {
+                "outbound": {**outbound.summary(), "automatic_rules": _AUTOMATIC_SNAT_NOTE},
+                "one_to_one": {
+                    "enabled": sum(1 for r in nats if r.origin == "onetoone" and r.enabled),
+                    "disabled": sum(1 for r in nats if r.origin == "onetoone" and not r.enabled),
+                    "outbound_only": sum(1 for r in nats if r.origin == "onetoone" and r.kind == "nat"),
+                },
+                "npt": {"enabled": sum(1 for el in root.findall(_NPT_RULES)
+                                       if (el.findtext("enabled") or "1").strip() != "0"),
+                        "disabled": sum(1 for el in root.findall(_NPT_RULES)
+                                        if (el.findtext("enabled") or "1").strip() == "0")},
+            },
             "system_settings": settings.summary(),
             "accounts": {
                 "users": len(users), "enabled_users": sum(1 for u in users if u.enabled),

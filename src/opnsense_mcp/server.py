@@ -692,6 +692,11 @@ def opn_config_review(
     port alias is never resolved and is reported as such); port forwards (destination NAT), rated by source and
     by whether OPNsense generates its own pass rule (`rule_link` auto or registered: none is stored in the
     config). Findings concern a `rule` or a `port_forward`.
+    NAT (findings concern `nat`; counts in `coverage.nat`): enabled 1:1 (binat) rules on the WAN, rated by the
+    enabled WAN pass rules whose destination includes the internal host (1:1 adds no pass rule itself); the
+    outbound NAT mode against the manual rules (rules ignored in automatic mode, outbound NAT off); manual source
+    NAT on an interface without a gateway. Automatic outbound rules are generated at run time and not listed;
+    NPTv6 and legacy outbound rules are only counted.
     The WAN interface (identifier wan) is checked for blocking bogon and private networks;
     `coverage.wan_interface_found` says whether it was found and enabled. Pass rules from an interface to any
     destination are checked for isolation: earlier block rules on the same interface must cover the private
@@ -702,7 +707,7 @@ def opn_config_review(
     an earlier quick rule with another action always matches first.
     Management: web GUI and SSH settings (protocol, listen interfaces, SSH password and root login; nothing
     else under system is read) and pass rules to the firewall itself on any protocol and port, rated by whether
-    the GUI or SSH listens on that interface. Outbound NAT rules and 1:1 NAT are only counted.
+    the GUI or SSH listens on that interface.
     Logging and exposed services (findings concern `settings`): whether default-block packets are logged, how
     many remote syslog destinations are enabled (host names and certificates are never read), whether the
     anti-lockout rule and the SSH lockout are disabled, and which DNS resolvers (Unbound, Dnsmasq) answer on

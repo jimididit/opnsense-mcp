@@ -35,3 +35,4 @@ docs/
 # Agent instructions (development only)
 AGENTS.md
 CLAUDE.md
+evals/report_*.md

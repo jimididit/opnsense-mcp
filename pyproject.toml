@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-  "fastmcp>=2.0,<4",
+  "fastmcp>=4.2.9,<5",
   "httpx>=0.27,<1",
   "defusedxml>=0.7,<1",
   "pydantic>=2,<3",  # already required by fastmcp; imported directly for tool input constraints

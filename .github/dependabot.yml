@@ -6,6 +6,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7 # let a bad release be noticed first; security updates are not delayed
+    ignore:
+      # fastmcp 4 breaks the approval step for writes (elicitation); it needs its own migration.
+      - dependency-name: fastmcp
+        update-types: ["version-update:semver-major"]
     groups:
       python:
         update-types: [minor, patch]

@@ -22,10 +22,10 @@ approval step. Two active probes (ping, traceroute) have their own gate.
 
 ## Install
 
-Install the `opnsense-mcp` command from a release tag (replace `v0.1.0` with the release you want):
+Install the `opnsense-mcp` command from a release tag (replace `v0.1.2` with the release you want):
 
 ```
-uv tool install git+https://github.com/jimididit/opnsense-mcp@v0.1.0
+uv tool install git+https://github.com/jimididit/opnsense-mcp@v0.1.2
 ```
 
 uv puts the command in its tool folder (`uv tool dir --bin` prints it; `uv tool update-shell` adds that folder to
@@ -47,8 +47,8 @@ The command is then `.venv/bin/opnsense-mcp` (Windows: `.venv\Scripts\opnsense-m
 Each release can carry `opnsense-mcp-readonly-<version>.mcpb`, a Claude Desktop extension. Open it with Claude
 Desktop to install; it asks for the firewall API URL, the API key and secret (stored in the system's credential
 store) and the firewall's CA certificate file, which is required unless the firewall's certificate comes from a
-public CA such as Let's Encrypt (a CA imported into the operating system is not used). Claude Desktop installs Python and the dependencies
-itself. This bundle cannot change the firewall: writes and probes are switched off and it offers no setting to
+public CA such as Let's Encrypt (a CA imported into the operating system is not used). Claude Desktop installs
+Python and the dependencies itself. This bundle cannot change the firewall: writes and probes are switched off and it offers no setting to
 switch them on, and it never turns certificate checks off (use the CA certificate for a self-signed firewall).
 
 Build it from a clone (needs Node.js for `npx`):
@@ -184,7 +184,7 @@ Configuration > Backups).
 ```
 uv pip install -e ".[dev]"
 uv run pytest
-uv run ruff check src tests scripts
+uv run ruff check .
 uv run mypy src
 uv run pip-audit
 ```
@@ -194,6 +194,10 @@ Tests mock the HTTP layer and need no firewall.
 `scripts/review_config_file.py <config.xml>` runs the configuration review on a downloaded configuration backup,
 offline (`--access` for the access review, `--shape` for element names only). It needs no API key and prints
 findings, never configuration values.
+
+## Security
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 ## Credits
 

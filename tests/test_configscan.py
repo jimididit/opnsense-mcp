@@ -388,7 +388,7 @@ def mgmt_findings(out, check):
     return sorted((f["severity"], f["text"][:40]) for f in out["findings"] if f["check"] == check)
 
 
-def test_ssh_settings_from_the_lab_layout_and_client_like_values():
+def test_ssh_settings_from_the_lab_layout_and_all_interfaces_values():
     lab_like = mgmt(ssh="<noauto>1</noauto><interfaces>lan</interfaces><enabled>enabled</enabled>"
                         "<passwordauth>1</passwordauth><port>2222</port><permitrootlogin>1</permitrootlogin>")
     out = configscan.review(config("", extra=lab_like))
@@ -396,8 +396,8 @@ def test_ssh_settings_from_the_lab_layout_and_client_like_values():
                                                    ("medium", "SSH allows password login.")]
     assert out["findings"][0]["management"]["ssh"] == {
         "enabled": True, "port": "2222", "root_login": True, "password_login": True, "interfaces": ["lan"]}
-    client_like = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>52022</port>")
-    out = configscan.review(config("", extra=client_like))
+    all_interfaces = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>2222</port>")
+    out = configscan.review(config("", extra=all_interfaces))
     assert [f[0] for f in mgmt_findings(out, "ssh_settings")] == ["info", "medium"]
     assert mgmt_findings(out, "ssh_settings")[1] == ("medium", "SSH listens on all interfaces, the WAN i")
     assert "TOPSECRET" not in str(out)
@@ -683,7 +683,7 @@ def test_ids_policy_text_is_cleaned_and_odd_values_are_safe():
 
 
 WAN_UP = "<interfaces><wan><enable>1</enable><if>igc0</if></wan><lan><if>igc1</if></lan></interfaces>"
-CLIENT_MGMT = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>52022</port>",
+OPEN_MGMT = mgmt(ssh="<enabled>enabled</enabled><permitrootlogin>1</permitrootlogin><port>2222</port>",
                    web="<protocol>https</protocol>")
 
 
@@ -692,7 +692,7 @@ def exposure(out, check):
 
 
 def test_all_interface_listening_is_lowered_only_when_no_wan_path_is_configured():
-    closed = configscan.review(config(rule("a", interface="opt2", dest="(self)", port=""), extra=WAN_UP + CLIENT_MGMT))
+    closed = configscan.review(config(rule("a", interface="opt2", dest="(self)", port=""), extra=WAN_UP + OPEN_MGMT))
     assert closed["coverage"]["wan_inbound_closed"] is True
     ssh = exposure(closed, "ssh_settings")[0]
     assert ssh["severity"] == "low" and "default block" in ssh["text"]
@@ -705,7 +705,7 @@ def test_all_interface_listening_is_lowered_only_when_no_wan_path_is_configured(
     rule("f", interface="", dest="any", port="443"),  # floating rule applies to the WAN too
 ])
 def test_a_wan_pass_rule_keeps_the_exposure_severity(extra_rules):
-    out = configscan.review(config(extra_rules, extra=WAN_UP + CLIENT_MGMT))
+    out = configscan.review(config(extra_rules, extra=WAN_UP + OPEN_MGMT))
     assert out["coverage"]["wan_inbound_closed"] is False
     ssh = exposure(out, "ssh_settings")[0]
     assert ssh["severity"] == "medium" and "default block" not in ssh["text"]
@@ -714,12 +714,12 @@ def test_a_wan_pass_rule_keeps_the_exposure_severity(extra_rules):
 def test_a_wan_block_rule_or_outbound_pass_does_not_count_as_a_path():
     rules = (rule("b", interface="wan", action="block", dest="wanip", port="1")
              + rule("o", interface="wan", direction="out", dest="any", port=""))
-    out = configscan.review(config(rules, extra=WAN_UP + CLIENT_MGMT))
+    out = configscan.review(config(rules, extra=WAN_UP + OPEN_MGMT))
     assert exposure(out, "ssh_settings")[0]["severity"] == "low"
 
 
 def test_without_a_wan_interface_the_exposure_is_never_lowered():
-    out = configscan.review(config("", extra=CLIENT_MGMT))
+    out = configscan.review(config("", extra=OPEN_MGMT))
     assert out["coverage"]["wan_inbound_closed"] is False
     assert exposure(out, "ssh_settings")[0]["severity"] == "medium"
 

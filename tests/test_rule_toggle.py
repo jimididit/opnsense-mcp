@@ -1,4 +1,4 @@
-"""Phase 5d: enable or disable one new-style rule. Plan guard, gates, toggle-then-apply, approval, verification."""
+"""Enable or disable one new-style rule. Plan guard, gates, toggle-then-apply, approval, verification."""
 
 import asyncio
 import base64

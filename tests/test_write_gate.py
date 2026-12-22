@@ -1,4 +1,4 @@
-"""The config-write gate (Phase 5): every gate closed by default, one typed entry point, fixed body, one in flight."""
+"""The config-write gate: every gate closed by default, one typed entry point, fixed body, one in flight."""
 
 import threading
 

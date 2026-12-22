@@ -1,4 +1,4 @@
-"""Plans for config writes (Phase 5, design in docs/HANDOFF.md): pure logic, no network and no server import.
+"""Plans for config writes: pure logic, no network and no server import.
 
 A plan is built from the saved config only (the alias, the rules that use it, the management settings). It holds the
 one change a human may approve: add or delete ONE address of an existing host or network alias. Plans live in memory,

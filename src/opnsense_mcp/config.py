@@ -55,7 +55,7 @@ class Config:
     allow_probes: bool = False
     # CIDRs a probe may target. Empty means nothing may be probed.
     probe_allow: tuple[str, ...] = ()
-    # Config writes (docs/HANDOFF.md, Phase 5), all closed by default: writes need OPNSENSE_ALLOW_WRITES, a listed
+    # Config writes, all closed by default: writes need OPNSENSE_ALLOW_WRITES, a listed
     # scope, a listed API host and their own API key (the read key never carries write rights).
     write_api_key: str = field(default="", repr=False)
     write_api_secret: str = field(default="", repr=False)

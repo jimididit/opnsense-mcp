@@ -6,12 +6,12 @@ Rules enforced on every request:
   3. A blocklist (halt, reboot, firmware update, config restore, ...) is always refused,
      checked after path normalization.
   4. Path suffixes (UUIDs etc.) must match a single-segment allowlist regex.
-  5. Probe endpoints (ping, traceroute: the one approved exception to "no write tools", see docs/HANDOFF.md) are
+  5. Probe endpoints (ping, traceroute) are neither reads nor config writes, so they have their own gate: they are
      refused by call() and call_raw(). They run only through probe_slot(): OPNSENSE_ALLOW_PROBES, a target allowlist
      (empty by default), a total budget, one probe in flight and a minimum spacing.
   6. Raw (non-JSON) responses exist only for endpoints registered raw=True, through call_raw(), with a
      size cap, a content-type check and a body that never appears in repr, str or error messages.
-  7. Config writes (Phase 5, approved design in docs/HANDOFF.md) exist only as write=True endpoints with a scope and run
+  7. Config writes exist only as write=True endpoints with a scope and run
      only through OPNsenseAPI.write(): OPNSENSE_ALLOW_WRITES, a listed scope, a listed API host, the separate write
      API key, a fixed request body built here, a budget and one write in flight. call() and call_raw() refuse them.
 
@@ -165,8 +165,8 @@ ENDPOINTS: dict[str, Endpoint] = {
     "ids_rulesets": Endpoint("ids/settings/list_rulesets"),  # unverified
     "ids_policies": Endpoint("ids/settings/search_policy", method="POST"),  # unverified
     "ids_installed_rules": Endpoint("ids/settings/search_installed_rules", method="POST"),  # unverified
-    # Probe endpoints (approved exception to "no write tools"): run only through OPNsenseAPI.probe(), never call().
-    # Shapes from the source at commit 09a98cd and the owner's devtools capture 2026-12-14; lab-verified: pending.
+    # Probe endpoints: run only through OPNsenseAPI.probe(), never call().
+    # Shapes from the source at commit 09a98cd and a browser capture of the GUI; lab-verified: pending.
     "ping_set": Endpoint("diagnostics/ping/set", method="POST", probe=True),
     "ping_start": Endpoint("diagnostics/ping/start", method="POST", probe=True),
     "ping_remove": Endpoint("diagnostics/ping/remove", method="POST", probe=True),

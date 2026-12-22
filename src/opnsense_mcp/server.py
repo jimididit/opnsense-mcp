@@ -25,7 +25,7 @@ mcp = FastMCP("opnsense")
 
 # Every tool only reads: say so in the tool definition (clients can use this for approval behaviour).
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-# The one write tool (Phase 5): destructive, for the client's own permission prompt on top of the user approval.
+# The one write tool: destructive, for the client's own permission prompt on top of the user approval.
 _WRITE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
 
 # Input limits are also checked by hand in each tool; these make them visible in the tool schema.

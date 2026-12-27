@@ -6,14 +6,14 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-  "fastmcp>=2.0,<4",
+  "fastmcp>=3.4.16,<4",
   "httpx>=0.27,<1",
   "defusedxml>=0.7,<1",
   "pydantic>=2,<3",  # already required by fastmcp; imported directly for tool input constraints
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "pip-audit>=2.7", "types-defusedxml"]
+dev = ["pytest>=8", "ruff>=0.17.8", "mypy>=2.5.0", "pip-audit>=2.7", "types-defusedxml"]
 
 [project.scripts]
 opnsense-mcp = "opnsense_mcp.server:main"
